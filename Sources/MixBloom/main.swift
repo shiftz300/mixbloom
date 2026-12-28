@@ -1,0 +1,113 @@
+import SwiftUI
+import AppKit
+import BloomCore
+
+@MainActor final class Delegate: NSObject, NSApplicationDelegate {
+    private let model = AppModel()
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let popover = NSPopover()
+    private var settingsWindow: NSWindow?
+    private var currentSymbol = ""
+    private var appearanceObserver: NSKeyValueObservation?
+
+    private func refreshIcon() {
+        let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let resource = dark ? "MixBloom" : "MixBloomLight"
+        guard let url = Bundle.main.url(forResource: resource, withExtension: "icns"),
+              let icon = NSImage(contentsOf: url) else { return }
+        NSApp.applicationIconImage = icon
+        if let tabs = settingsWindow?.contentViewController as? NSTabViewController {
+            tabs.tabViewItems.first?.image = icon
+            settingsWindow?.toolbar?.items.first(where: { $0.label == "通用" })?.image = icon
+        }
+    }
+
+    private func displaySpeaker(_ output: SoundDevice?) {
+        let name = SpeakerSymbol.name(volume: output?.volume, muted: output?.muted)
+        let volume = model.showVolume ? output?.volume : nil
+        let title = volume.map { " \(Int(($0 * 100).rounded()))%" } ?? ""
+        item.length = title.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
+        item.button?.title = title
+        item.button?.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        guard name != currentSymbol else { return }
+        currentSymbol = name
+        let symbol = NSImage(systemSymbolName: name, accessibilityDescription: "MixBloom")
+        symbol?.isTemplate = true
+        item.button?.image = symbol
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--check-loopback",
+           let pid = pid_t(CommandLine.arguments[2]) {
+            DispatchQueue.global().async {
+                do { try loopbackCheck(pid); exit(0) }
+                catch { print("FAIL", error); exit(1) }
+            }
+            return
+        }
+        #endif
+        refreshIcon()
+        appearanceObserver = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.refreshIcon() }
+        }
+        let button = item.button
+        displaySpeaker(nil)
+        model.outputChanged = { [weak self] output in self?.displaySpeaker(output) }
+        button?.toolTip = "MixBloom"
+        button?.target = self
+        button?.action = #selector(toggle)
+        let host = NSHostingController(rootView: Panel(model: model) { [weak self] in self?.settings() })
+        host.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = host
+        popover.behavior = .transient
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
+        model.audio.start(model.rules)
+        if CommandLine.arguments.contains("--panel") { toggle() }
+        if CommandLine.arguments.contains("--settings") { settings() }
+    }
+
+    @objc private func sleeping() { model.endTest(); model.audio.stop() }
+    @objc private func waking() { model.resetBluetooth(); model.audio.start(model.rules) }
+    @objc private func toggle() {
+        guard let button = item.button else { return }
+        if popover.isShown { popover.performClose(nil); return }
+        model.audio.rescan()
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+    }
+
+    private func settings() {
+        popover.performClose(nil)
+        if settingsWindow == nil {
+            let window = makeSettingsWindow(model: model)
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.title = "MixBloom 设置"
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
+            refreshIcon()
+        }
+        NSApp.activate()
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !popover.isShown { toggle() }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        model.endTest()
+        model.audio.stop()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+}
+
+let app = NSApplication.shared
+let delegate = Delegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

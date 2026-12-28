@@ -1,0 +1,127 @@
+import Foundation
+import CoreAudio
+import BloomCore
+import GainRT
+
+if CommandLine.arguments.contains("--loopback-uid") {
+    guard let device = Inventory().outputs.first(where: { $0.name == "BlackHole 2ch" && $0.symbol == "waveform" }) else { exit(1) }
+    print(device.uid)
+    exit(0)
+}
+
+func check(_ ok: @autoclosure () -> Bool, _ name: String) {
+    if !ok() { fatalError("FAIL: " + name) }
+    print("PASS " + name)
+}
+
+let suite = "MixBloom-check-" + UUID().uuidString
+let defaults = UserDefaults(suiteName: suite)!
+defer { defaults.removePersistentDomain(forName: suite) }
+var safari = Rule()
+var live = Rule()
+let route = Route(device: 31, uid: "test", stream: 501, rate: 96000, processes: [21, 19])
+check(Plan(safari, route) == nil, "unity playback needs no tap")
+safari.volume = 0.4
+live.volume = 0.2
+live.bypass = true
+let original = Plan(safari, route)
+check(original?.route.processes == [19, 21], "process order stable")
+check(Plan(live, route) == nil && original?.gain == 0.4, "same-device bypass and attenuation")
+safari.muted = true
+check(Plan(safari, route)?.gain == 0, "mute")
+Preferences.save(["live": live, "browser": safari], to: defaults)
+let restored = Preferences.load(defaults)
+check(restored["live"] == live && restored["browser"] == safari, "persisted bypass and mute")
+live.bypass = false
+check(Plan(live, route)?.gain == 0.2, "preserve gain on unbypass")
+check(Plan(safari, nil) == nil, "incompatible route")
+safari.muted = false
+check(Plan(safari, route) == original, "automatic gain recovery")
+
+func renderChecks(_ hz: Double) {
+    let n = Int(hz / 100)
+    var samples = (0..<2*n).map { $0.isMultiple(of: 2) ? Float(0.5) : -0.25 }
+    var output = [Float](repeating: -1, count: 2*n)
+    let gain = MBGainCreate(0.4, hz)!
+    defer { MBGainFree(gain) }
+    samples.withUnsafeMutableBytes { src in
+        output.withUnsafeMutableBytes { dst in
+            var input = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 2,
+                mDataByteSize: UInt32(src.count), mData: src.baseAddress))
+            var out = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 2,
+                mDataByteSize: UInt32(dst.count), mData: dst.baseAddress))
+            let pcm = dst.bindMemory(to: Float.self)
+            check(MBGainRender(gain, &input, &out) && pcm[0] == 0.2 && pcm[1] == -0.1, "stereo gain @ \(hz)")
+            MBGainSet(gain, 0)
+            check(MBGainRender(gain, &input, &out) && pcm[0] < 0.2 && pcm[0] > 0 &&
+                  pcm.suffix(n).allSatisfy { $0 == 0 }, "ramp to mute")
+            MBGainSet(gain, 2)
+            check(MBGainRender(gain, &input, &out) && pcm[2*n-2] == 0.5, "no boost")
+            input.mBuffers.mDataByteSize -= 8
+            check(!MBGainRender(gain, &input, &out) && MBGainFaulted(gain) &&
+                  pcm.allSatisfy { $0 == 0 }, "reject mismatched frames and clear output")
+        }
+    }
+}
+for hz in [44100.0, 48000, 96000] { renderChecks(hz) }
+
+let current = Inventory()
+for device in current.outputs {
+    print(device.selected ? "*" : "-", device.name, device.volume.map { String($0) } ?? "fixed", device.symbol)
+}
+print("Active applications:", current.apps.count, "Eligible:", current.apps.filter { $0.route != nil }.count)
+check(Set(current.outputs.map(\.uid)).count == current.outputs.count, "unique device UIDs")
+check(current.outputs.filter(\.selected).count <= 1, "single default output")
+check(current.outputs.allSatisfy { !$0.uid.hasPrefix("org.mixbloom.tap.") }, "no internal outputs")
+
+for (level, mute, icon) in [(nil as Float?, false, "speaker.wave.3.fill"),
+                           (0, false, "speaker.slash.fill"), (1, true, "speaker.slash.fill"),
+                           (0.2, false, "speaker.wave.1.fill"), (0.6, false, "speaker.wave.2.fill"),
+                           (1, false, "speaker.wave.3.fill")] {
+    check(SpeakerSymbol.name(volume: level, muted: mute) == icon, "menu bar \(icon)")
+}
+
+check(current.inputs.filter(\.selected).count <= 1, "single default input")
+check(current.inputs.allSatisfy(\.isInput) && !current.outputs.contains(where: \.isInput), "separate input and output controls")
+print("Inputs:", current.inputs.map { $0.name })
+var switching = BluetoothSwitch()
+check(switching.connected(["a"], enabled: true) == nil, "no device switch on launch")
+check(switching.connected(["a", "b"], enabled: false) == nil, "auto selection opt-in")
+check(switching.connected(["a", "b"], enabled: true) == nil, "no switch on preference change")
+check(switching.connected(["b","c"], enabled: true) == "c", "only newly connected headset")
+check(switching.connected(["c"], enabled: true) == nil, "no change on disconnect")
+var profile = CodecProfile()
+profile.bitrate = 1000
+profile.rate = 44100
+check(profile.bitrate == 900, "V5 packet size cap")
+profile.codec = .ldac
+profile.bitrate = 990
+profile.rate = 88200
+check(profile.arguments == ["ldac","88200","909"], "LDAC quality follows sample rate")
+profile.save(defaults)
+var saved = CodecProfile.load(defaults)
+check(saved == profile, "codec persistence")
+saved.codec = .v5
+check(saved.arguments == ["v5","44100","900"], "independent codec preferences")
+if CommandLine.arguments.contains("--profiles") {
+    let url = URL(fileURLWithPath: "dist/MixBloom.app/Contents/Helpers/CodecProbe.app/Contents/MacOS/CodecProbe")
+    var count = 0
+    for codec in CodecProfile.Codec.allCases {
+        profile.codec = codec
+        for hz in codec.rates {
+            profile.rate = hz
+            for kbps in profile.bitrates {
+                profile.bitrate = kbps
+                let job = Process()
+                job.executableURL = url
+                job.arguments = ["--offline"] + profile.arguments
+                job.standardOutput = FileHandle.nullDevice
+                try job.run()
+                job.waitUntilExit()
+                precondition(job.terminationStatus == 0, "Failed \(profile.arguments)")
+                count += 1
+            }
+        }
+    }
+    print("PASS \(count) bundled encoder profiles")
+}
