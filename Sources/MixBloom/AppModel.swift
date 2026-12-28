@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 @MainActor @Observable final class AppModel {
     var snapshot: Snapshot?
+    var panelVisible = false
     var showVolume = UserDefaults.standard.bool(forKey: "showVolume") {
         didSet {
             UserDefaults.standard.set(showVolume, forKey: "showVolume")
@@ -15,8 +16,14 @@ import UniformTypeIdentifiers
     var autoBluetooth = UserDefaults.standard.bool(forKey: "autoBluetooth") {
         didSet { UserDefaults.standard.set(autoBluetooth, forKey: "autoBluetooth") }
     }
-    var profile = CodecProfile.load() {
-        didSet { profile.save(); testResult = nil }
+    var profiles = CodecProfiles() { didSet { testResult = nil } }
+    private var profileUID: String {
+        if !testTarget.isEmpty { return testTarget }
+        return headphones.count == 1 ? headphones[0].uid : ""
+    }
+    var profile: CodecProfile {
+        get { profiles[profileUID] }
+        set { profiles[profileUID] = newValue }
     }
     var testTarget = "" { didSet { testResult = nil } }
     var testing = false
@@ -24,8 +31,27 @@ import UniformTypeIdentifiers
     @ObservationIgnored private var probe: Process?
     @ObservationIgnored private var switcher = BluetoothSwitch()
 
-    var headphones: [SoundDevice] {
-        snapshot?.inventory.outputs.filter(\.isBluetooth) ?? []
+    // The system removes the native output while we own its AVDTP link.
+    // Keep the row and the stop action stable across that transition.
+    var outputs: [SoundDevice] {
+        var list = snapshot?.inventory.outputs ?? []
+        if let pinned = snapshot?.stream?.output, !list.contains(where: { $0.uid == pinned.uid }) {
+            list.insert(pinned, at: 0)
+        }
+        return list
+    }
+
+    var headphones: [SoundDevice] { outputs.filter(\.isBluetooth) }
+
+    func chooseCodec(_ device: SoundDevice, _ choice: CodecProfile.Codec?, bitrate: Int? = nil) {
+        guard !testing else { return }
+        notice = nil
+        guard let choice else { audio.stopStream(); return }
+        var requested = profiles[device.uid]
+        requested.codec = choice
+        if let source = snapshot?.inventory.clock(for: device) { requested.rate = Int(source.sampleRate) }
+        if let bitrate { requested.bitrate = bitrate }
+        audio.selectCodec(requested, for: device)
     }
 
     func resetBluetooth() {
@@ -34,12 +60,17 @@ import UniformTypeIdentifiers
     }
 
     private func receive(_ update: Snapshot) {
+        let previous = snapshot?.stream
         snapshot = update
+        if let stream = update.stream, let device = stream.output, stream.sending,
+           profiles[device.uid] != stream.profile {
+            profiles[device.uid] = stream.profile
+        }
         outputChanged?(update.inventory.outputs.first(where: \.selected))
         if let message = update.message { notice = message }
         let ids = Set(headphones.map(\.uid))
         if !testTarget.isEmpty && !ids.contains(testTarget) { testTarget = "" }
-        if let uid = switcher.connected(ids, enabled: autoBluetooth),
+        if let uid = switcher.connected(ids, enabled: autoBluetooth && previous?.output == nil && update.stream?.output == nil),
            let newDevice = headphones.first(where: { $0.uid == uid && !$0.selected }) {
             audio.control(newDevice, .select)
         }
@@ -48,7 +79,7 @@ import UniformTypeIdentifiers
     func sendAudio(_ app: AudioApp, to device: SoundDevice) {
         guard !testing, snapshot?.stream == nil, rules[app.id]?.bypass != true else { return }
         notice = nil
-        audio.startStream(app: app, device: device, profile: profile)
+        audio.startStream(app: app, device: device, profile: profiles[device.uid])
     }
 
     func testCodec() {
@@ -56,11 +87,7 @@ import UniformTypeIdentifiers
         let target = testTarget
         let destination = headphones.first(where: { $0.uid == target })
         guard target.isEmpty || destination != nil else { testResult = "耳机已断开"; return }
-        let task = Process()
-        task.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/CodecProbe.app/Contents/MacOS/CodecProbe")
-        task.arguments = [destination?.name ?? "--offline"] + profile.arguments
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
+        let task = CodecProbe.task(for: destination, profile: profile)
         task.terminationHandler = { [weak self] finished in
             let status = finished.terminationStatus
             Task { @MainActor in
@@ -68,12 +95,9 @@ import UniformTypeIdentifiers
                 self.probe = nil
                 self.testing = false
                 guard self.testTarget == target else { return }
-                switch status {
-                case 0: self.testResult = target.isEmpty ? "编码通过" : "已发送静音包"
-                case 3: self.testResult = "耳机不可用"
-                case 4: self.testResult = "耳机忙或不支持"
-                default: self.testResult = "测试失败"
-                }
+                self.testResult = status == 0
+                    ? (target.isEmpty ? "编码通过" : "已发送静音包")
+                    : CodecProbe.failure(status)
             }
         }
         do {

@@ -13,8 +13,8 @@
     <key>LSMinimumSystemVersion</key><string>14.2</string>
     <key>LSUIElement</key><true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>测试编码或将所选应用的音频发送到指定耳机。</string>
+    <string>切换编码时会重连所选耳机并发送应用音频。</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>MixBloom 需要读取选定应用的音频才能实时调节它的音量。不会保存音频。</string>
+    <string>MixBloom 读取应用音频以调节音量或发送到蓝牙耳机。直通应用除外，不保存音频。</string>
 </dict>
 </plist>

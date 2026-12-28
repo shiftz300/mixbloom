@@ -6,7 +6,9 @@ Right-click an app and choose **Bypass** to leave its audio untouched while adju
 
 Per-app volume requires macOS system audio recording permission. MixBloom never saves audio. Quitting or enabling Bypass can restore sound to a muted app.
 
-Bluetooth uses macOS by default. Experimental LHDC V5 and LDAC streaming is opt-in for one app at a time. Select a matching sample rate in Settings, then right-click the app to choose a connected headset. This requires an idle Bluetooth audio endpoint and has only been verified with an offline receiver. If the link fails, sound may return to the original output.
+Use the sliders beside a Bluetooth headset to start **LDAC** or **LHDC V5**. MixBloom reconnects the headset and routes compatible apps on the default output at its native sample rate. Both codecs offer adaptive and fixed bitrates on the same link. Choose **系统** to return to macOS.
+
+This experimental route uses public Bluetooth APIs. The headset must advertise the selected codec. Calls can prevent switching. Bypassed apps stay on the original output, and disconnecting can resume speaker playback.
 
 ## Build
 

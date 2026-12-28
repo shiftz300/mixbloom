@@ -21,9 +21,15 @@ public final class AudioCoordinator: @unchecked Sendable {
     private var sessions: [String: TapSession] = [:]
     private var failed: [String: (Route, String)] = [:]
     private var pending = false
+    private var connectionCheckPending = false
+    #if DEBUG
+    private var deferredFixture: String?
+    private var fixtureOnly: String?
+    #endif
     private var stopped = true
     private var watchdog: DispatchSourceTimer?
     private var stream: BluetoothStream?
+    private var queuedOutput: (SoundDevice, CodecProfile, Float, Bool)?
     private var transferTimer: DispatchSourceTimer?
 
     public init(deliver: @escaping @MainActor @Sendable (Snapshot) -> Void) {
@@ -47,7 +53,9 @@ public final class AudioCoordinator: @unchecked Sendable {
             self.rules[id] = rule
             self.failed[id] = nil
             if rule.bypass && self.stream?.appID == id { self.finishStream() }
-            let redirected = self.stream?.appID == id && self.stream?.ready == true
+            let redirected = !rule.bypass && self.stream?.closing == false &&
+                ((self.stream?.appID == id && self.stream?.ready == true) ||
+                 (self.stream?.sending == true && self.stream?.includes(self.sessions[id]?.route) == true))
             if let session = self.sessions[id], redirected || rule.gain != nil {
                 session.update(rule.gain ?? 1)
             } else {
@@ -59,7 +67,23 @@ public final class AudioCoordinator: @unchecked Sendable {
 
     public func control(_ device: SoundDevice, _ control: Control) {
         queue.async {
-            guard !self.stopped, Property(device.id, kAudioDevicePropertyDeviceUID).string == device.uid else { return }
+            guard !self.stopped else { return }
+            if let current = self.stream, current.output != nil, !device.isInput {
+                if current.target == device.uid {
+                    switch control {
+                    case .volume(let gain): current.volume = min(1,max(0,gain))
+                    case .mute(let mute): current.muted = mute
+                    case .select: return
+                    }
+                    self.schedule()
+                    return
+                }
+                if case .select = control {
+                    self.queuedOutput = nil
+                    self.finishStream()
+                }
+            }
+            guard Property(device.id, kAudioDevicePropertyDeviceUID).string == device.uid else { return }
             let ok: Bool
             switch control {
             case .select: ok = (device.isInput ? defaultInput : defaultOutput).write(device.id)
@@ -80,6 +104,7 @@ public final class AudioCoordinator: @unchecked Sendable {
     }
 
     private func reset() {
+        queuedOutput = nil
         finishStream()
         observe([])
         for key in Array(sessions.keys) { remove(key) }
@@ -126,11 +151,48 @@ public final class AudioCoordinator: @unchecked Sendable {
         }
     }
 
+    private func connectPending() {
+        guard !stopped else { return }
+        var waiting = false
+        var changed = false
+        for (id, session) in sessions where !session.connected {
+            #if DEBUG
+            if deferredFixture == id { waiting = true; continue }
+            #endif
+            do {
+                if try !session.connectIfReady() { waiting = true }
+            } catch {
+                failed[id] = (session.route, String(describing: error))
+                remove(id)
+                changed = true
+            }
+        }
+        if changed { schedule() }
+        guard waiting, !connectionCheckPending else { return }
+        connectionCheckPending = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in
+            guard let self else { return }
+            self.connectionCheckPending = false
+            // Look up current sessions, never retain a cancelled or replaced tap.
+            self.connectPending()
+        }
+    }
+
     private func refresh(_ message: String? = nil) {
         guard !stopped else { return }
         let inventory = Inventory()
         observe(inventory.watched)
-        if let current = stream {
+        var report = message
+        if let current = stream, current.output != nil, !current.closing {
+            // Loss of the native Bluetooth endpoint is expected. Loss of
+            // the PCM source, or a clock change, must return local playback.
+            if current.sending && !inventory.outputs.contains(where: {
+                $0.selected && $0.uid == current.route.uid && $0.sampleRate == current.route.rate
+            }) {
+                report = "输出已变化，已停止蓝牙发送"
+                finishStream()
+            }
+        } else if let current = stream, current.output == nil {
             let source = inventory.apps.first { $0.id == current.appID }
             if source?.route != current.route || rules[current.appID]?.bypass == true ||
                 (current.target != nil && !inventory.outputs.contains { $0.uid == current.target && $0.isBluetooth }) {
@@ -139,7 +201,11 @@ public final class AudioCoordinator: @unchecked Sendable {
         }
         var plans: [String: Plan] = [:]
         for app in inventory.apps {
-            let redirected = stream?.appID == app.id && stream?.ready == true
+            #if DEBUG
+            if let fixtureOnly, fixtureOnly != app.id { continue }
+            #endif
+            let redirected = stream?.closing == false && ((stream?.appID == app.id && stream?.ready == true) ||
+                (stream?.sending == true && stream?.includes(app.route) == true))
             plans[app.id] = Plan(rules[app.id] ?? Rule(), app.route, redirect: redirected)
         }
         for (id, session) in sessions where plans[id]?.route != session.route { remove(id) }
@@ -148,6 +214,7 @@ public final class AudioCoordinator: @unchecked Sendable {
             do { sessions[id] = try TapSession(plan) }
             catch { failed[id] = (plan.route, String(describing: error)) }
         }
+        connectPending()
         if !sessions.isEmpty && watchdog == nil {
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(40))
@@ -155,7 +222,7 @@ public final class AudioCoordinator: @unchecked Sendable {
             watchdog = timer
             timer.resume()
         }
-        let snapshot = Snapshot(inventory: inventory, failures: failed.mapValues { $0.1 }, message: message, stream: stream?.status)
+        let snapshot = Snapshot(inventory: inventory, failures: failed.mapValues { $0.1 }, message: report, stream: stream?.status)
         Task { @MainActor [deliver] in deliver(snapshot) }
     }
 
@@ -176,15 +243,54 @@ public final class AudioCoordinator: @unchecked Sendable {
         }
     }
 
+    public func selectCodec(_ profile: CodecProfile, for device: SoundDevice) {
+        queue.async {
+            guard !self.stopped else { return }
+            if let current = self.stream {
+                guard current.output?.uid == device.uid, !current.closing else { return }
+                guard current.profile != profile else { return }
+                if current.profile.codec == profile.codec, current.profile.rate == profile.rate {
+                    current.changeBitrate(profile)
+                    return
+                }
+                self.queuedOutput = (device, profile, current.volume, current.muted)
+                self.finishStream()
+                self.refresh()
+            } else {
+                self.connectOutput(device, profile)
+            }
+        }
+    }
+
+    private func connectOutput(_ requested: SoundDevice, _ profile: CodecProfile,
+                               volume: Float? = nil, muted: Bool? = nil) {
+        let inventory = Inventory()
+        guard let destination = inventory.outputs.first(where: { $0.uid == requested.uid && $0.isBluetooth }),
+              let source = inventory.clock(for: destination), let clock = source.stream else {
+            refresh("耳机或立体声输出不可用")
+            return
+        }
+        var selected = profile
+        selected.rate = Int(source.sampleRate)
+        let route = Route(device: source.id, uid: source.uid, stream: clock, rate: source.rate, processes: [])
+        do {
+            try beginStream("", route, destination, selected, direct: true)
+            if let volume { stream?.volume = volume }
+            if let muted { stream?.muted = muted }
+        } catch { refresh(String(describing: error)) }
+    }
+
     public func stopStream() {
         queue.async {
+            self.queuedOutput = nil
             self.finishStream()
             self.refresh()
         }
     }
 
-    private func beginStream(_ id: String, _ route: Route, _ output: SoundDevice?, _ profile: CodecProfile) throws {
-        let current = try BluetoothStream(appID: id, route: route, device: output, profile: profile)
+    private func beginStream(_ id: String, _ route: Route, _ output: SoundDevice?, _ profile: CodecProfile,
+                             direct: Bool = false) throws {
+        let current = try BluetoothStream(appID: id, route: route, device: output, profile: profile, direct: direct)
         stream = current
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(40))
@@ -193,17 +299,35 @@ public final class AudioCoordinator: @unchecked Sendable {
             do {
                 let wasReady = current.ready
                 let wasSending = current.sending
+                let previous = current.profile
                 try current.poll()
                 guard current.ready else { return }
+                if direct {
+                    if !wasReady {
+                        guard Inventory().outputs.contains(where: {
+                            $0.selected && $0.uid == route.uid && $0.sampleRate == route.rate
+                        }) else { throw AudioError("系统输出已变化") }
+                        self.transferTimer?.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
+                    }
+                    if current.adjustmentRejected {
+                        current.adjustmentRejected = false
+                        self.refresh("耳机不支持该码率")
+                    } else if current.sending != wasSending || current.profile != previous { self.refresh() }
+                    guard !current.closing else { return }
+                    try current.pumpOutput(self.sessions)
+                    return
+                }
                 if !wasReady {
                     self.refresh()
                     guard self.stream === current else { return }
-                    guard let session = self.sessions[id], session.redirect(true) else {
-                        throw AudioError("无法建立应用音频通道")
-                    }
-                    self.transferTimer?.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
                 }
                 guard let session = self.sessions[id] else { throw AudioError("应用已停止输出") }
+                guard session.connected else { return }
+                if !current.redirected {
+                    guard session.redirect(true) else { throw AudioError("无法建立应用音频通道") }
+                    current.redirected = true
+                    self.transferTimer?.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
+                }
                 try current.pump(session)
                 if current.sending != wasSending { self.refresh() }
             } catch {
@@ -220,9 +344,35 @@ public final class AudioCoordinator: @unchecked Sendable {
         guard let current = stream else { return }
         transferTimer?.cancel()
         transferTimer = nil
-        _ = sessions[current.appID]?.redirect(false)
+        if current.closing {
+            if stopped { stream = nil }
+            return
+        }
+        for session in sessions.values where session.redirected { _ = session.redirect(false) }
         current.close()
-        stream = nil
+        guard !stopped, current.output != nil, current.child.isRunning else {
+            stream = nil
+            return
+        }
+        // Serialize handoff. The old helper owns restoration until it exits.
+        waitForRelease(current)
+    }
+
+    private func waitForRelease(_ current: BluetoothStream) {
+        queue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self, process = current.child] in
+            guard let self, let current = self.stream, current.child === process, !self.stopped else { return }
+            guard !current.child.isRunning else { self.waitForRelease(current); return }
+            self.stream = nil
+            let next = self.queuedOutput
+            self.queuedOutput = nil
+            if current.child.terminationStatus == 15 {
+                self.refresh("耳机未恢复立体声，请重新连接")
+            } else if let (device, profile, volume, muted) = next {
+                self.connectOutput(device, profile, volume: volume, muted: muted)
+            } else {
+                self.refresh()
+            }
+        }
     }
 
     private func checkCallbacks() {
@@ -239,6 +389,18 @@ public final class AudioCoordinator: @unchecked Sendable {
 
 #if DEBUG
 extension AudioCoordinator {
+    public func restrictToSilentSource() {
+        queue.sync { fixtureOnly = "com.shiftz300.MixBloom.SilentSource" }
+    }
+
+    public var silentSourceRedirected: Bool {
+        queue.sync {
+            guard let fixtureOnly else { return false }
+            return sessions.count == 1 && sessions[fixtureOnly]?.redirected == true &&
+                sessions[fixtureOnly]?.isRunning == true && stream?.sending == true
+        }
+    }
+
     // Manual acceptance harness. Only the isolated fixture can be captured.
     public func watchReopen(pid: pid_t, peerID: String) throws {
         let sourceID = "com.shiftz300.MixBloom.SilentSource"
@@ -281,6 +443,64 @@ extension AudioCoordinator {
             }
             Thread.sleep(forTimeInterval: 0.1)
         }
+    }
+
+    // Stall one fixture before IOProc start while another is already streaming.
+    private func verifyPendingBypass(_ peer: URL, on route: Route, fixture: String,
+                                     source: String, original: TapSession) throws {
+        let child = Process()
+        child.executableURL = peer
+        child.arguments = [route.uid]
+        try child.run()
+        defer {
+            queue.sync { deferredFixture = nil }
+            if child.isRunning { child.terminate(); child.waitUntilExit() }
+        }
+        func waitFor(_ label: String, _ predicate: () -> Bool) throws {
+            let deadline = DispatchTime.now() + .seconds(3)
+            while !queue.sync(execute: predicate) {
+                if DispatchTime.now() >= deadline { throw AudioError(label) }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+        }
+        try waitFor("No second source") {
+            Inventory().apps.first { $0.id == fixture }?.route?.device == route.device
+        }
+        var control = Rule()
+        control.volume = 0.6
+        queue.sync { deferredFixture = fixture }
+        setRule(fixture, rule: control)
+        try waitFor("Did not enter readiness wait") { sessions[fixture]?.connected == false }
+        // Longer than the entire PCM FIFO at 44.1 kHz. A blocking wait would
+        // starve the first application's relay even though the devices match.
+        Thread.sleep(forTimeInterval: 0.45)
+        control.bypass = true
+        setRule(fixture, rule: control)
+        try queue.sync {
+            deferredFixture = nil
+            guard sessions[fixture] == nil, failed[fixture] == nil else {
+                throw AudioError("Bypass did not cancel pending start")
+            }
+        }
+        Thread.sleep(forTimeInterval: 0.12)
+        guard queue.sync(execute: { sessions[fixture] == nil && sessions[source] === original &&
+                    stream?.sending == true && stream?.child.isRunning == true }) else {
+            throw AudioError("Late connection or interrupted peer stream")
+        }
+        print("PASS pending Bypass cancelled without starving Bluetooth")
+        control.bypass = false
+        setRule(fixture, rule: control)
+        try waitFor("Concurrent tap did not start") { sessions[fixture]?.isRunning == true }
+        control.muted = true
+        setRule(fixture, rule: control)
+        try waitFor("Concurrent mute failed") { sessions[fixture]?.marker(true) == true }
+        control.bypass = true
+        setRule(fixture, rule: control)
+        guard queue.sync(execute: { sessions.count == 1 && sessions[source] === original &&
+                    stream?.sending == true && failed.isEmpty }) else {
+            throw AudioError("Concurrent bypass disturbed stream")
+        }
+        print("PASS independent gain, mute and Bypass on second application")
     }
 
     func verifyIsolation(_ route: Route, _ peer: URL, hardware: Bool) throws {
@@ -378,7 +598,24 @@ extension AudioCoordinator {
                 Thread.sleep(forTimeInterval: 0.02)
             }
             guard queue.sync(execute: { stream?.sending == true }) else { throw AudioError("Missing encoder ACK") }
-            Thread.sleep(forTimeInterval: 1.2)
+            if !hardware, codec == .ldac, let selected {
+                try verifyPendingBypass(peer, on: route, fixture: bypassID, source: sourceID, original: selected)
+            }
+            let requested = Int(ProcessInfo.processInfo.environment["MIXBLOOM_SOAK_SECONDS"] ?? "") ?? 0
+            let duration = requested > 0 ? min(300, Double(requested)) : 1.2
+            let start = DispatchTime.now().uptimeNanoseconds
+            let bytes = queue.sync { stream?.transferredBytes ?? 0 }
+            Thread.sleep(forTimeInterval: duration)
+            let total = queue.sync { stream?.transferredBytes ?? 0 }
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+            let frames = Double(total) / 6 - Double(bytes) / 6
+            let delta = abs(frames - elapsed * route.rate)
+            // Polling can straddle a hardware block. Require stable throughput,
+            // not sample-accurate synchronization with the wall clock.
+            guard total > bytes, delta < max(4096, route.rate * 0.10) else {
+                throw AudioError("Unexpected PCM throughput: \(frames) frames in \(elapsed)s")
+            }
+            print("PASS \(codec.title) delivered \(Int(frames)) frames in \(String(format: "%.2f", elapsed))s")
             guard queue.sync(execute: { stream?.child.isRunning == true && sessions[sourceID] === selected }) else {
                 throw AudioError("Stream lost or original session rebuilt")
             }
@@ -408,6 +645,14 @@ extension AudioCoordinator {
             throw AudioError("No tap after restarting the coordinator")
         }
         print("PASS coordinator stop and restart with saved rules")
+        let old = queue.sync { sessions[sourceID] }
+        queue.sync { reset(); schedule() }
+        Thread.sleep(forTimeInterval: 0.6)
+        guard queue.sync(execute: {
+            sessions.count == 1 && sessions[sourceID] !== old && sessions[sourceID]?.isRunning == true &&
+            (hardware || sessions[sourceID]?.marker(false) == true)
+        }) else { throw AudioError("No fresh session after simulated HAL restart") }
+        print("PASS simulated HAL restart releases and reapplies gain")
     }
 }
 #endif

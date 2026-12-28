@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import BloomCore
 
-@MainActor final class Delegate: NSObject, NSApplicationDelegate {
+@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let model = AppModel()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let popover = NSPopover()
@@ -23,8 +23,11 @@ import BloomCore
     }
 
     private func displaySpeaker(_ output: SoundDevice?) {
-        let name = SpeakerSymbol.name(volume: output?.volume, muted: output?.muted)
-        let volume = model.showVolume ? output?.volume : nil
+        let stream = model.snapshot?.stream
+        let direct = stream?.output != nil && stream?.sending == true
+        let level = direct ? stream?.volume : output?.volume
+        let name = SpeakerSymbol.name(volume: level, muted: direct ? stream?.muted : output?.muted)
+        let volume = model.showVolume ? level : nil
         let title = volume.map { " \(Int(($0 * 100).rounded()))%" } ?? ""
         item.length = title.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
         item.button?.title = title
@@ -70,6 +73,7 @@ import BloomCore
         host.sizingOptions = [.preferredContentSize]
         popover.contentViewController = host
         popover.behavior = .transient
+        popover.delegate = self
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
@@ -77,6 +81,9 @@ import BloomCore
         if CommandLine.arguments.contains("--panel") { toggle() }
         if CommandLine.arguments.contains("--settings") { settings() }
     }
+
+    func popoverWillShow(_ notification: Notification) { model.panelVisible = true }
+    func popoverDidClose(_ notification: Notification) { model.panelVisible = false }
 
     @objc private func sleeping() { model.endTest(); model.audio.stop() }
     @objc private func waking() { model.resetBluetooth(); model.audio.start(model.rules) }
@@ -116,6 +123,14 @@ import BloomCore
 }
 
 let app = NSApplication.shared
+#if DEBUG
+if #available(macOS 14.4, *), CommandLine.arguments.count == 5,
+   CommandLine.arguments[1] == "--check-codec-menu" {
+    app.setActivationPolicy(.prohibited)
+    let args = CommandLine.arguments
+    exit(checkCodecMenu(name: args[2], codec: args[3], fixture: args[4]) ? 0 : 1)
+}
+#endif
 let delegate = Delegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)

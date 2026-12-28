@@ -28,6 +28,9 @@ int main(int argc, char **argv) {
         supply(silent, q, b);
     }
     if (AudioQueueStart(q, NULL)) return 5;
-    CFRunLoopRunInMode(kCFRunLoopDefaultMode, silent ? 940 : 95, false);
+    const char *duration = getenv("MIXBLOOM_SOAK_SECONDS");
+    unsigned seconds = duration ? (unsigned)strtoul(duration, NULL, 10) : 0;
+    if (seconds > 300) seconds = 300;
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, silent ? 940 : 95 + seconds * 2, false);
     AudioQueueDispose(q, true);
 }

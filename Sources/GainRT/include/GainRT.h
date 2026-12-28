@@ -9,6 +9,8 @@ void MBGainSet(MBGain *state, float volume);
 bool MBGainRedirect(MBGain *state, bool enabled);
 unsigned MBGainReadPCM24(MBGain *state, uint8_t *destination, unsigned maxFrames);
 bool MBGainOverflowed(MBGain *state);
+unsigned MBGainMix(MBGain *s, float *mix, unsigned maxFrames);
+void MBPackPCM24(const float *mix, uint8_t *dst, unsigned frames, float gain);
 void MBGainFree(MBGain *state);
 bool MBGainRender(MBGain *state, const AudioBufferList *input, AudioBufferList *output);
 bool MBGainFaulted(MBGain *state);

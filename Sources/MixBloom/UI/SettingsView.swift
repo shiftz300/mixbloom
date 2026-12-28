@@ -74,21 +74,7 @@ private struct BluetoothSettings: View {
                 .help("蓝牙耳机连接时设为默认输出")
             Section {
                 Group {
-                    Picker("编码", selection: $model.profile.codec) {
-                        ForEach(CodecProfile.Codec.allCases, id: \.self) { codec in
-                            Text(codec.title).tag(codec)
-                        }
-                    }
-                    Picker("采样率", selection: $model.profile.rate) {
-                        ForEach(model.profile.codec.rates, id: \.self) { hz in
-                            Text(verbatim: String(format: "%g kHz", Double(hz) / 1000)).tag(hz)
-                        }
-                    }
-                    Picker("码率", selection: $model.profile.bitrate) {
-                        ForEach(model.profile.bitrates, id: \.self) { rate in
-                            Text(verbatim: rate == 0 ? "自适应" : "\(rate) kbps").tag(rate)
-                        }
-                    }
+                    CodecControls(profile: $model.profile)
                     if !model.headphones.isEmpty {
                         Picker("测试设备", selection: $model.testTarget) {
                             Text("离线").tag("")
@@ -114,7 +100,7 @@ private struct BluetoothSettings: View {
                     }
                 }
             } header: {
-                Text("蓝牙编码 · 实验").help("右键应用可发送到耳机，需匹配输出采样率")
+                Text("蓝牙编码 · 实验").help("菜单栏耳机行可直接切换编码，采样率跟随当前输出")
             }
         }.formStyle(.grouped)
     }

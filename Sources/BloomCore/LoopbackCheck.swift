@@ -24,10 +24,24 @@ public func loopbackCheck(_ pid: pid_t, hardware: Bool) throws {
     for _ in 0..<3 {
         let session = try TapSession(Plan(rule, route)!)
         defer { session.close() }
-        Thread.sleep(forTimeInterval: 0.45)
-        guard session.isRunning && !session.faulted else { throw AudioError("Callback result running=\(session.isRunning) faulted=\(session.faulted)") }
+        while try !session.connectIfReady() { Thread.sleep(forTimeInterval: 0.01) }
+        // Use the same two-second startup deadline as the live callback
+        // watchdog. A published HAL stream need not have rendered yet.
+        let start = DispatchTime.now()
+        while !session.isRunning || (!hardware && !session.marker(false)) {
+            if session.faulted || DispatchTime.now() >= start + .seconds(2) {
+                throw AudioError("Callback startup running=\(session.isRunning) gain=\(session.marker(false)) faulted=\(session.faulted)")
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let elapsedMS = (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+        print("Initial callback and gain check in \(elapsedMS) ms")
         session.update(0)
-        Thread.sleep(forTimeInterval: 0.08)
+        let muteDeadline = DispatchTime.now() + .milliseconds(500)
+        while !hardware && !session.marker(true) && DispatchTime.now() < muteDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        guard !session.faulted else { throw AudioError("Callback fault while muting") }
         guard hardware || (session.marker(false) && session.marker(true)) else {
             throw AudioError("Expected marker missing. Gain: \(session.marker(false)) mute: \(session.marker(true))")
         }

@@ -10,11 +10,23 @@ fi
 ldac="$upstream/third_party/libldac"
 v5="$upstream/third_party/liblhdcv5"
 dir=.build/CodecProbe.app/Contents
+source_file=Experiments/Bluetooth/Direct.m
+binary="$dir/MacOS/CodecProbe"
+if [[ "${1:-}" == --reconnect-test ]]; then
+    source_file=Tests/HeadsetReconnect.m
+    dir=.build/ReconnectTest.app/Contents
+    binary="$dir/MacOS/CodecProbe"
+    shift
+elif [[ "${1:-}" == --check-transport ]]; then
+    source_file=Tests/BluetoothProbe.m
+    binary=.build/CheckBluetooth
+fi
 mkdir -p "$dir/MacOS" "$dir/Resources"
-clang -mmacosx-version-min=14.2 -O2 -ffp-contract=off -fwrapv -fobjc-arc -framework Foundation -framework IOBluetooth \
+clang -mmacosx-version-min=14.2 -O2 -ffp-contract=off -fwrapv -fobjc-arc -framework Foundation -framework IOBluetooth -framework CoreAudio \
     -I"$ldac" -I"$ldac/inc" -I"$ldac/abr/inc" -I"$v5/include" \
     "$ldac"/{src/ldaclib.c,src/ldacBT.c,abr/src/ldacBT_abr.c,ldac_a2dp.c} \
-    "$v5"/src/*.c Experiments/Bluetooth/Probe.m -o "$dir/MacOS/CodecProbe"
+    "$v5"/src/*.c "$source_file" -o "$binary"
+if [[ "${1:-}" == --check-transport ]]; then exec "$binary"; fi
 for library in libldac liblhdcv5; do
     mkdir -p "$dir/Resources/$library"
     cp "$upstream/third_party/$library/"{LICENSE,NOTICE,VERSION} "$dir/Resources/$library/"
@@ -25,9 +37,9 @@ cat > "$dir/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>CodecProbe</string>
 <key>CFBundleIdentifier</key><string>com.shiftz300.MixBloom.CodecProbe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>NSBluetoothAlwaysUsageDescription</key><string>测试编码或将所选应用的音频发送到指定耳机。</string>
+<key>NSBluetoothAlwaysUsageDescription</key><string>切换编码时会重连所选耳机并发送应用音频。</string>
 </dict></plist>
 PLIST
-codesign --force --sign "${CODE_SIGN_IDENTITY:--}" .build/CodecProbe.app
+codesign --force --sign "${CODE_SIGN_IDENTITY:--}" "${dir%/Contents}"
 if [[ "${1:-}" == --build-only ]]; then exit 0; fi
 "$dir/MacOS/CodecProbe" "$@"

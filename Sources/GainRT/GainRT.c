@@ -66,22 +66,40 @@ bool MBGainRedirect(MBGain *s, bool enabled) {
 
 bool MBGainOverflowed(MBGain *s) { return s->fifo && atomic_load(&s->fifo->overflow); }
 
-unsigned MBGainReadPCM24(MBGain *s, uint8_t *dst, unsigned maxFrames) {
+void MBPackPCM24(const float *mix, uint8_t *dst, unsigned frames, float gain) {
+    gain = clamp(gain);
+    for (unsigned i=0; i<frames*2; ++i) {
+        float x = isfinite(mix[i]) ? mix[i]*gain : 0;
+        uint32_t word = (uint32_t)(int32_t)lrintf(fminf(8388607, fmaxf(-8388608, x*8388608)));
+        *dst++ = word; *dst++ = word >> 8; *dst++ = word >> 16;
+    }
+}
+
+// Accumulate on the control queue, after each application's gain ramp.
+// Only the final sum is converted to the encoder's interleaved PCM format.
+static unsigned consume(MBGain *s, uint8_t *dst, float *mix, unsigned maxFrames) {
     PCMQueue *q = s->fifo;
-    if (!q || !dst || !atomic_load(&s->redirect)) return 0;
+    if (!q || (!dst && !mix) || !atomic_load(&s->redirect)) return 0;
     unsigned r = atomic_load_explicit(&q->read, memory_order_relaxed);
     unsigned available = atomic_load_explicit(&q->write, memory_order_acquire) - r;
     unsigned n = available < maxFrames ? available : maxFrames;
     for (unsigned i=0; i<n; ++i) {
         const float *frame = q->samples[(r+i) % fifoFrames];
-        for (unsigned ch=0; ch<2; ++ch) {
-            float x = isfinite(frame[ch]) ? frame[ch] : 0;
-            uint32_t word = (uint32_t)(int32_t)lrintf(fminf(8388607, fmaxf(-8388608, x*8388608)));
-            *dst++ = word; *dst++ = word >> 8; *dst++ = word >> 16;
+        if (mix) {
+            mix[i*2] += frame[0];
+            mix[i*2+1] += frame[1];
+        } else {
+            MBPackPCM24(frame, dst + i*6, 1, 1);
         }
     }
     atomic_store_explicit(&q->read, r+n, memory_order_release);
     return n;
+}
+unsigned MBGainReadPCM24(MBGain *s, uint8_t *dst, unsigned maxFrames) {
+    return consume(s, dst, NULL, maxFrames);
+}
+unsigned MBGainMix(MBGain *s, float *mix, unsigned maxFrames) {
+    return consume(s, NULL, mix, maxFrames);
 }
 void MBGainSet(MBGain *s, float value) { atomic_store_explicit(&s->target, clamp(value), memory_order_relaxed); }
 bool MBGainFaulted(MBGain *s) { return atomic_load(&s->invalid); }

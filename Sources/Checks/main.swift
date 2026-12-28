@@ -75,6 +75,17 @@ func renderChecks(_ hz: Double) {
             var packed = [UInt8](repeating: 0, count: n * 6)
             check(MBGainReadPCM24(gain, &packed, UInt32(n)) == n &&
                   Array(packed.prefix(6)) == [0, 0, 64, 0, 0, 224], "packed stereo PCM24 little-endian")
+            let other = MBGainCreate(0.5, hz)!
+            defer { MBGainFree(other) }
+            var mix = [Float](repeating: 0, count: 2*n)
+            check(MBGainRender(gain, &input, &out) && MBGainRedirect(other, true) &&
+                  MBGainRender(other, &input, &out) && MBGainMix(other, &mix, UInt32(n)) == n &&
+                  MBGainMix(gain, &mix, UInt32(n)) == n && mix[0] == 0.75 && mix[1] == -0.375,
+                  "mix two apps once at their independent levels")
+            MBPackPCM24(mix, &packed, UInt32(n), 0.5)
+            check(Array(packed.prefix(6)) == [0, 0, 48, 0, 0, 232], "headset master volume")
+            MBPackPCM24(mix, &packed, UInt32(n), 0)
+            check(packed.allSatisfy { $0 == 0 }, "headset master mute")
             for _ in 0..<40 { _ = MBGainRender(gain, &input, &out) }
             check(MBGainOverflowed(gain) && pcm[0] == 0.5, "backpressure restores local output")
             check(MBGainRedirect(gain, true) && MBGainReadPCM24(gain, &packed, UInt32(n)) == 0,
@@ -107,6 +118,7 @@ for (level, mute, icon) in [(nil as Float?, false, "speaker.wave.3.fill"),
 check(current.inputs.filter(\.selected).count <= 1, "single default input")
 check(current.inputs.allSatisfy(\.isInput) && !current.outputs.contains(where: \.isInput), "separate input and output controls")
 print("Inputs:", current.inputs.map { $0.name })
+check(Set((1...16).map { CodecProbe.failure(Int32($0)) }).count == 16, "distinct codec and channel failures")
 var switching = BluetoothSwitch()
 check(switching.connected(["a"], enabled: true) == nil, "no device switch on launch")
 check(switching.connected(["a", "b"], enabled: false) == nil, "auto selection opt-in")
@@ -126,6 +138,33 @@ var saved = CodecProfile.load(defaults)
 check(saved == profile, "codec persistence")
 saved.codec = .v5
 check(saved.arguments == ["v5","44100","900"], "independent codec preferences")
+var perDevice = CodecProfiles(defaults)
+perDevice["A"].codec = .v5
+perDevice["A"].bitrate = 400
+perDevice["B"].rate = 48000
+perDevice["B"].bitrate = 660
+let reloaded = CodecProfiles(defaults)
+check(reloaded["A"].arguments == ["v5","44100","400"] &&
+      reloaded["B"].arguments == ["ldac","48000","660"], "independent headset presets survive restart")
+check(reloaded["C"] == profile && reloaded[""] == profile, "unsaved headset inherits previous settings")
+
+let batteryData = Data(#"""
+{"SPBluetoothDataType":[{"device_connected":[
+  {"Pair":{"device_address":"01-23-45-67-89-AB","device_batteryLevelMain":"100%"}},
+  {"Pair":{"device_address":"01-23-45-67-89-CD","device_batteryLevelLeft":"20%","device_batteryLevelRight":"65%","device_batteryLevelCase":"90%"}},
+  {"Invalid":{"device_batteryLevelMain":"101%"}},
+  {"Empty":{"device_batteryLevelMain":0}}],
+  "device_not_connected":[{"Offline":{"device_batteryLevelMain":"60%"}}]}]}
+"""#.utf8)
+let batteries = HeadsetBattery.parse(batteryData)
+check(batteries.count == 3 && HeadsetBattery.parse(Data()).isEmpty, "connected batteries only, reject invalid levels")
+check(HeadsetBattery.match(batteries, uid: "01:23:45:67:89:ab:output", name: "Renamed")?.percent == 100,
+      "match headset battery by address across renames")
+let earbuds = HeadsetBattery.match(batteries, uid: "01-23-45-67-89-CD:output", name: "Pair")
+check(earbuds?.percent == 20 && earbuds?.detail.contains("90%") == true, "lower earbud charge and case detail")
+check(HeadsetBattery.match(batteries, uid: "unknown", name: "Pair") == nil &&
+      HeadsetBattery.match(batteries, uid: "unknown", name: "Empty")?.percent == 0,
+      "hide ambiguous levels and preserve zero")
 if CommandLine.arguments.contains("--profiles") {
     let url = URL(fileURLWithPath: "dist/MixBloom.app/Contents/Helpers/CodecProbe.app/Contents/MacOS/CodecProbe")
     var count = 0

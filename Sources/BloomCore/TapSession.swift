@@ -18,19 +18,25 @@ final class TapSession {
     private var state: OpaquePointer?
     private var lastProgress = DispatchTime.now()
     private var callbacks: UInt32 = 0
+    private var gain: Float
     private let uid = "org.mixbloom.tap." + UUID().uuidString
+
+    private var deadline = DispatchTime.distantFuture
+    var connected: Bool { state != nil }
 
     init(_ plan: Plan) throws {
         route = plan.route
+        gain = plan.gain
         do {
-            try start(plan.gain)
+            try prepare()
+            deadline = .now() + .milliseconds(400)
         } catch {
             close()
             throw error
         }
     }
 
-    private func start(_ gain: Float) throws {
+    private func prepare() throws {
         let desc = CATapDescription(processes: route.processes, deviceUID: route.uid, stream: 0)
         desc.name = "MixBloom"
         desc.uuid = UUID()
@@ -55,35 +61,50 @@ final class TapSession {
             ]]
         ]
         try AudioError.check(AudioHardwareCreateAggregateDevice(config as CFDictionary, &aggregate), "无法建立临时音频设备")
-        // The aggregate's streams are published asynchronously by HAL.
+    }
+
+    // HAL publishes the aggregate streams asynchronously. Never wait on the
+    // control queue: it also handles Bypass, teardown and the Bluetooth pump.
+    func connectIfReady() throws -> Bool {
+        if connected { return true }
+        guard aggregate != 0, tap != 0 else { throw AudioError("调音会话已结束") }
         let physicalInputs = Property(route.device, kAudioDevicePropertyStreams, input).ids.count
-        var ready = false
-        for _ in 0..<40 {
-            let sources = Property(aggregate, kAudioDevicePropertyStreams, input).ids
-            let sinks = Property(aggregate, kAudioDevicePropertyStreams, output).ids
-            if sources.count == physicalInputs + 1, sinks.count == 1,
-               let source = sources.last, let sink = sinks.first,
-               [source, sink].allSatisfy({ validStereo(Property($0, kAudioStreamPropertyVirtualFormat)
-                   .read(AudioStreamBasicDescription()), rate: route.rate) }) {
-                ready = true
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.01)
+        let sources = Property(aggregate, kAudioDevicePropertyStreams, input).ids
+        let sinks = Property(aggregate, kAudioDevicePropertyStreams, output).ids
+        guard sources.count == physicalInputs + 1, sinks.count == 1,
+              let source = sources.last, let sink = sinks.first,
+              [source, sink].allSatisfy({ validStereo(Property($0, kAudioStreamPropertyVirtualFormat)
+                    .read(AudioStreamBasicDescription()), rate: route.rate) }) else {
+            if DispatchTime.now() >= deadline { throw AudioError("输出格式未就绪") }
+            return false
         }
-        guard ready, Property(route.device, kAudioDevicePropertyStreams, output).ids == [route.stream],
+        guard Property(route.device, kAudioDevicePropertyStreams, output).ids == [route.stream],
               Property(route.device, kAudioDevicePropertyDeviceUID).string == route.uid,
-              route.processes.allSatisfy({ Property($0, kAudioProcessPropertyDevices, output).ids == [route.device] }),
-              let state = MBGainCreate(gain, route.rate) else {
+              Property(route.device, kAudioDevicePropertyNominalSampleRate).read(0.0) == route.rate,
+              (Property(route.device, kAudioDevicePropertyHogMode).read(pid_t(-1)) ?? -1) == -1,
+              route.processes.allSatisfy({
+                  Property($0, kAudioProcessPropertyIsRunningOutput).number == 1 &&
+                  Property($0, kAudioProcessPropertyDevices, output).ids == [route.device]
+              }), let state = MBGainCreate(gain, route.rate) else {
             throw AudioError("输出已变化或无法以原格式播放")
         }
         self.state = state
         try AudioError.check(MBGainConnect(state, aggregate, UInt32(physicalInputs + 1)), "无法启动音频输出")
         lastProgress = .now()
+        return true
     }
 
+    private(set) var redirected = false
     func redirect(_ enabled: Bool) -> Bool {
         guard let state else { return false }
-        return MBGainRedirect(state, enabled)
+        guard MBGainRedirect(state, enabled) else { return false }
+        redirected = enabled
+        return true
+    }
+
+    func mix(into buffer: inout [Float], frames: UInt32) throws {
+        guard let state, !MBGainOverflowed(state) else { throw AudioError("蓝牙传输积压") }
+        _ = MBGainMix(state, &buffer, frames)
     }
 
     func readPCM(_ bytes: inout [UInt8]) throws -> Int {
@@ -92,13 +113,16 @@ final class TapSession {
         return Int(MBGainReadPCM24(state, &bytes, capacity)) * 6
     }
 
-    func update(_ gain: Float) { if let state { MBGainSet(state, gain) } }
+    func update(_ gain: Float) {
+        self.gain = gain
+        if let state { MBGainSet(state, gain) }
+    }
     #if DEBUG
     func marker(_ muted: Bool) -> Bool { state.map { MBGainMarker($0, muted) } ?? false }
     #endif
     var isRunning: Bool { state.map { MBGainCallbacks($0) > 0 } ?? false }
     var faulted: Bool {
-        guard let state else { return true }
+        guard let state else { return false }
         let count = MBGainCallbacks(state)
         if callbacks != count {
             callbacks = count

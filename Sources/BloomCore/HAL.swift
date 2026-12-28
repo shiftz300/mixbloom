@@ -158,6 +158,16 @@ public struct Inventory: Sendable {
     public let apps: [AudioApp]
     let watched: Set<Property>
 
+    // Direct A2DP removes the native headset endpoint. Use the remaining
+    // default stereo device as the tap clock, never change a hardware rate.
+    public func clock(for destination: SoundDevice) -> SoundDevice? {
+        if let selected = outputs.first(where: \.selected), selected.uid != destination.uid {
+            return selected.stream == nil ? nil : selected
+        }
+        return outputs.first { $0.stream != nil &&
+            Property($0.id, kAudioDevicePropertyTransportType).number == kAudioDeviceTransportTypeBuiltIn }
+    }
+
     public init() {
         let selected = defaultOutput.number
         let selectedInput = defaultInput.number
