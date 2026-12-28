@@ -101,7 +101,7 @@ final class BluetoothStream {
         sentAdjustment = false
     }
 
-    // R: negotiated and initialized. S: first packet submitted successfully.
+    // R: negotiated and initialized. S: first media write completed.
     func poll() throws {
         var code: UInt8 = 0
         let result = recv(socket.fileDescriptor, &code, 1, 0)
@@ -120,6 +120,7 @@ final class BluetoothStream {
                 ready = true
                 lastProgress = .now()
             case 83 where ready: sending = true
+            case 84: throw AudioError(CodecProbe.failure(17)) // T: missing media completion
             case 81, 70: // Q = first packet at new quality, F = prior quality retained
                 guard let next = adjustment else { throw AudioError("码率响应无效") }
                 if code == 81 { profile = next } else { adjustmentRejected = true }

@@ -95,9 +95,10 @@ static int runMedia(IOBluetoothDevice *device, Codec codec) {
     fprintf(stderr,"Media status=0x%08x MTU=%u\n", (unsigned)status,channel.outgoingMTU);
     if (status || !channel) return ProbeMedia;
     session.media = channel;
+    session.writer = [MediaWrites new];
     int result = ProbeLink;
     if (write(STDOUT_FILENO,"R",1)==1 && nextCode(STDOUT_FILENO,4)=='S') {
-        result = packets(codec,channel) ? ProbeSuccess : mediaError;
+        result = packets(codec,channel,session.writer) ? ProbeSuccess : mediaError;
         char code = result ? (char)result : 'D';
         if (write(STDOUT_FILENO,&code,1)==1) nextCode(STDOUT_FILENO,3);
     }

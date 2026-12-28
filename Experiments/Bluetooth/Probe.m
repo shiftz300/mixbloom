@@ -17,7 +17,7 @@ static const uint16_t psm = 25;
 // Exit codes are also consumed by the settings panel and the live sender.
 enum { ProbeSuccess=0, ProbeEncoder=1, ProbeArguments=2, ProbeMissing=3, ProbeLink=4,
        ProbeBusy=5, ProbeFormat=6, ProbeRejected=7, ProbeAmbiguous=8, ProbeMTU=9, ProbeSignaling=10, ProbeMedia=11,
-       ProbeTimeout=12, ProbeOpenRejected=13, ProbeStartRejected=14 };
+       ProbeTimeout=12, ProbeOpenRejected=13, ProbeStartRejected=14, ProbeWriteTimeout=17 };
 
 static NSString *addressPrefix(NSString *uid) {
     if (uid.length < 17) return nil;
@@ -52,6 +52,7 @@ static uint8_t v5Limits;
 static BOOL streaming;
 static BOOL disconnected;
 static int mediaError = ProbeEncoder;
+#import "MediaWrites.h"
 
 static int nextBlock(uint8_t *dst, size_t n) {
     double deadline = NSProcessInfo.processInfo.systemUptime + 2;
@@ -61,7 +62,10 @@ static int nextBlock(uint8_t *dst, size_t n) {
         int status = poll(&fd, 1, 10);
         if (status < 0 && errno == EINTR) continue;
         if (status < 0) return -1;
-        if (!status) continue;
+        if (!status) {
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:NSDate.date];
+            continue;
+        }
         ssize_t got = read(fd.fd, dst, n);
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) return (int)got;
@@ -214,7 +218,8 @@ static unsigned ldacPrefix(const uint8_t *data, unsigned length, unsigned capaci
     return used;
 }
 
-static BOOL packets(Codec codec, IOBluetoothL2CAPChannel *channel) {
+static BOOL packets(Codec codec, IOBluetoothL2CAPChannel *channel, MediaWrites *writer) {
+    writer.channel = channel;
     const unsigned mtu = channel ? MIN(channel.outgoingMTU, 1000) : 679;
     mediaError = ProbeMTU;
     // Leave room for one full HQ stereo frame and both headers.
@@ -227,7 +232,7 @@ static BOOL packets(Codec codec, IOBluetoothL2CAPChannel *channel) {
     uint8_t pcm[960 * 6] = {0}, packet[1000] = {0x80, 96, 0, 0, 0, 0, 0, 0, 0x4d, 0x42, 0, 1};
     uint8_t batch[kLdacMinL2CAPMTU - kLdacRTPHeaderSize];
     uint32_t block = 0, clock = 0;
-    uint16_t sequence = 0;
+    uint32_t sequence = 0;
     char error[256] = {0};
     ldac_a2dp *ldac = NULL;
     lhdcv5_enc_t *v5 = NULL;
@@ -294,6 +299,7 @@ static BOOL packets(Codec codec, IOBluetoothL2CAPChannel *channel) {
                     if (!qualityAck && write(STDIN_FILENO,"F",1)!=1) goto end;
                 }
                 double now = NSProcessInfo.processInfo.systemUptime;
+                queued += writer.frames;
                 if (ldac && tier == kLdacQualityABR) {
                     int depth = (int)(queued / (rate / 100));
                     if (ldac_a2dp_tick_abr(ldac,depth,MIN(0.25,now-lastTick),error,sizeof error)<0) goto end;
@@ -338,7 +344,7 @@ static BOOL packets(Codec codec, IOBluetoothL2CAPChannel *channel) {
                     if (samples > frames || ((offset == endOffset) != (samples == frames))) goto end;
                 }
                 if (bytes > mtu || !frames) goto end;
-                uint16_t seq = htons(sequence++);
+                uint16_t seq = htons((uint16_t)sequence++);
                 uint32_t stamp = htonl(clock);
                 memcpy(packet+2, &seq, 2);
                 memcpy(packet+4, &stamp, 4);
@@ -350,12 +356,14 @@ static BOOL packets(Codec codec, IOBluetoothL2CAPChannel *channel) {
                     if (disconnected) goto end;
                     // Limit catch-up bursts without altering the samples or RTP timestamps.
                     if (framed) earliest = MAX(now,earliest) + samples / (rate * 1.15);
-                    if ([channel writeSync:packet length:(UInt16)bytes]) goto end;
+                    if (![writer submit:packet length:bytes frames:(unsigned)samples]) goto end;
                 }
                 clock += samples;
                 frames -= samples;
             } while (offset < endOffset);
             boundary = YES;
+            // S and Q confirm completion, not just admission to the queue.
+            if (channel && streaming && (!acknowledged || qualityAck) && ![writer drain]) goto end;
             if (qualityAck) {
                 if (write(STDIN_FILENO,"Q",1)!=1) goto end;
                 qualityAck = NO;
@@ -366,12 +374,21 @@ static BOOL packets(Codec codec, IOBluetoothL2CAPChannel *channel) {
             }
         }
     }
+    if (channel && (![writer drain] || writer.completed != sequence)) goto end;
     if (framed) fprintf(stderr,"Discarded late input: %llu frames\n",(unsigned long long)trimmed);
     ok = streaming ? acknowledged : clock >= rate * 0.94 && clock <= rate && sequence > 0;
     fprintf(channel ? stderr : stdout, "%s %s %u Hz %u kbps: %u packets, %u frames, MTU %u\n",
            codec == LDAC ? "LDAC" : "LHDC V5", channel ? "transmit" : "offline",
            rate, ldac ? ldac_a2dp_bitrate_kbps(ldac) : kbps, sequence, clock, mtu);
 end:
+    if (channel) fprintf(stderr,"Media writes: completed=%u peak=%u status=0x%08x maxCall=%.2fms maxWait=%.2fms\n",
+                         writer.completed,writer.peak,(unsigned)writer.error,writer.longestCall*1000,writer.longestWait*1000);
+    if (writer.error == kIOReturnTimeout) {
+        mediaError = ProbeWriteTimeout;
+        // The signaling client may spend seconds restoring native audio.
+        // Report the failure before the host's general watchdog fires.
+        if (streaming) (void)write(STDIN_FILENO,"T",1);
+    }
     if (ldac) ldac_a2dp_close(ldac);
     if (v5) lhdcv5_enc_free(v5);
     if (!ok) fprintf(stderr, "Encoder or channel failure %s\n", error);
@@ -381,6 +398,7 @@ end:
 @interface Signaling : NSObject <IOBluetoothL2CAPChannelDelegate>
 @property(strong) IOBluetoothL2CAPChannel *channel;
 @property(weak) IOBluetoothL2CAPChannel *media;
+@property(strong) MediaWrites *writer;
 @property(strong) NSData *reply;
 @property(strong) IOBluetoothL2CAPChannel *opened;
 @property IOReturn openStatus;
@@ -393,6 +411,15 @@ end:
 @end
 
 @implementation Signaling
+- (void)l2capChannelWriteComplete:(IOBluetoothL2CAPChannel *)channel refcon:(void *)refcon status:(IOReturn)status {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self l2capChannelWriteComplete:channel refcon:refcon status:status];
+        });
+        return;
+    }
+    if (channel == self.media) [self.writer complete:(uintptr_t)refcon status:status];
+}
 - (void)l2capChannelOpenComplete:(IOBluetoothL2CAPChannel *)channel status:(IOReturn)error {
     if (!self.opening) return;
     self.openStatus = error;
@@ -515,8 +542,9 @@ end:
             result = ProbeMedia;
         } else {
             self.media = media;
+            self.writer = [MediaWrites new];
             if ([self request:Start bytes:&seid length:1])
-                result = packets(codec, media) ? ProbeSuccess : mediaError;
+                result = packets(codec, media, self.writer) ? ProbeSuccess : mediaError;
             else result = self.requestError;
             self.media = nil;
         }
@@ -562,7 +590,7 @@ int main(int argc, const char *argv[]) {
             NSData *d = [NSData dataWithBytes:caps length:sizeof caps];
             if (configuration(d, LDAC).length != 10 || configuration(d, LHDC).length != 13 ||
                 configuration([d subdataWithRange:NSMakeRange(0, sizeof caps-1)], LHDC)) return 1;
-            return packets(LDAC, nil) && packets(LHDC, nil) ? 0 : 1;
+            return packets(LDAC, nil, nil) && packets(LHDC, nil, nil) ? 0 : 1;
         }
         if (argc == 6 && !strcmp(argv[5], "--stream")) {
             streaming = YES;
@@ -573,7 +601,7 @@ int main(int argc, const char *argv[]) {
         Codec codec = !strcmp(argv[2],"v5") ? LHDC : LDAC;
         if (argc == 5 && !parseProfile(codec, atoi(argv[3]), atoi(argv[4]))) return 2;
         NSString *uid = NSProcessInfo.processInfo.environment[@"MIXBLOOM_OUTPUT_UID"];
-        if (!uid && !strcmp(argv[1], "--offline")) return packets(codec, nil) ? 0 : 1;
+        if (!uid && !strcmp(argv[1], "--offline")) return packets(codec, nil, nil) ? 0 : 1;
         NSString *name = [NSString stringWithUTF8String:argv[1]];
         IOBluetoothDevice *device = nil;
         int found = findHeadset([IOBluetoothDevice pairedDevices], uid, name, &device);

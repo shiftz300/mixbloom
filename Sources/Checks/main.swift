@@ -118,7 +118,7 @@ for (level, mute, icon) in [(nil as Float?, false, "speaker.wave.3.fill"),
 check(current.inputs.filter(\.selected).count <= 1, "single default input")
 check(current.inputs.allSatisfy(\.isInput) && !current.outputs.contains(where: \.isInput), "separate input and output controls")
 print("Inputs:", current.inputs.map { $0.name })
-check(Set((1...16).map { CodecProbe.failure(Int32($0)) }).count == 16, "distinct codec and channel failures")
+check(Set((1...17).map { CodecProbe.failure(Int32($0)) }).count == 17, "distinct codec and channel failures")
 var switching = BluetoothSwitch()
 check(switching.connected(["a"], enabled: true) == nil, "no device switch on launch")
 check(switching.connected(["a", "b"], enabled: false) == nil, "auto selection opt-in")

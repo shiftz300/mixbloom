@@ -12,6 +12,7 @@ typedef NS_ENUM(unsigned, Mode) { Accept, InUse, Incompatible, Reject, SmallMTU,
 @property BOOL media, closed, aborted, finished;
 @property Codec codec;
 @property unsigned packets;
+@property int ackReader;
 @property uint32_t timestamp;
 @end
 
@@ -22,34 +23,49 @@ typedef NS_ENUM(unsigned, Mode) { Accept, InUse, Incompatible, Reject, SmallMTU,
 - (void)receive:(uint8_t *)bytes size:(NSUInteger)size {
     [self.receiver l2capChannelData:(id)self data:bytes length:size];
 }
+- (IOReturn)writeAsync:(void *)data length:(UInt16)length refcon:(void *)token {
+    assert(self.media && !self.closed);
+    const uint8_t *packet = data;
+    assert(length > 12 && length <= self.outgoingMTU && packet[0] == 0x80 && packet[1] == 96);
+    unsigned sequence = (packet[2] << 8) | packet[3];
+    uint32_t stamp;
+    memcpy(&stamp, packet+4, 4);
+    assert(sequence == self.packets && ntohl(stamp) == self.timestamp);
+    unsigned frames;
+    if (self.codec == LDAC) {
+        assert(packet[13] == kLdacSyncWord && (packet[12] & 0xf0) == 0);
+        frames = (packet[12] & 15) * (rate > 48000 ? 256 : 128);
+        unsigned pos = 13;
+        for (int i = 0; i < packet[12]; ++i) {
+            assert(pos + 3 <= length && packet[pos] == kLdacSyncWord);
+            pos += 4 + ((((unsigned)packet[pos+1] << 8) | packet[pos+2]) >> 2 & 511);
+        }
+        assert(pos == length);
+    } else {
+        assert(packet[13] == (uint8_t)sequence);
+        frames = (packet[12] >> 2) * 240;
+    }
+    assert(frames > 0);
+    self.timestamp += frames;
+    self.packets++;
+    // A real transport may consume the caller's bytes after writeAsync returns.
+    if (self.mode == NoReply) return noErr;
+    NSData *expected = [NSData dataWithBytes:data length:length];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        assert(!self.closed && !memcmp(data, expected.bytes, length));
+        if (self.ackReader > 0) {
+            char signals[4];
+            ssize_t n = recv(self.ackReader, signals, sizeof signals, MSG_PEEK|MSG_DONTWAIT);
+            // R is immediate, S and Q must follow the corresponding completions.
+            assert(n == self.packets && !memcmp(signals,"RS",n));
+        }
+        [self.receiver l2capChannelWriteComplete:(id)self refcon:token status:noErr];
+    });
+    return noErr;
+}
 - (IOReturn)writeSync:(void *)data length:(UInt16)length {
     const uint8_t *packet = data;
-    assert(!self.closed);
-    if (self.media) {
-        assert(length > 12 && length <= self.outgoingMTU && packet[0] == 0x80 && packet[1] == 96);
-        unsigned sequence = (packet[2] << 8) | packet[3];
-        uint32_t stamp;
-        memcpy(&stamp, packet+4, 4);
-        assert(sequence == self.packets && ntohl(stamp) == self.timestamp);
-        unsigned frames;
-        if (self.codec == LDAC) {
-            assert(packet[13] == kLdacSyncWord && (packet[12] & 0xf0) == 0);
-            frames = (packet[12] & 15) * (rate > 48000 ? 256 : 128);
-            unsigned pos = 13;
-            for (int i = 0; i < packet[12]; ++i) {
-                assert(pos + 3 <= length && packet[pos] == kLdacSyncWord);
-                pos += 4 + ((((unsigned)packet[pos+1] << 8) | packet[pos+2]) >> 2 & 511);
-            }
-            assert(pos == length);
-        } else {
-            assert(packet[13] == (uint8_t)sequence);
-            frames = (packet[12] >> 2) * 240;
-        }
-        assert(frames > 0);
-        self.timestamp += frames;
-        self.packets++;
-        return 0;
-    }
+    assert(!self.closed && !self.media);
     uint8_t header = (packet[0] & 0xf0) | 2;
     uint8_t reply[] = {header, packet[1]};
     switch (packet[1]) {
@@ -159,8 +175,130 @@ static void test(Mode mode, Codec codec, int expected) {
     }
 }
 
+@interface ControlledChannel : NSObject
+@property(weak) Signaling *receiver;
+@property unsigned attempts;
+@property IOReturn immediate;
+@property BOOL inlineCompletion;
+@property BOOL onceBusy;
+@property(strong) NSMutableArray<NSNumber *> *tickets;
+@end
+
+@implementation ControlledChannel
+- (IOReturn)writeAsync:(void *)data length:(UInt16)length refcon:(void *)token {
+    self.attempts++;
+    if (self.onceBusy && self.attempts == 1) return kIOReturnNoSpace;
+    if (self.immediate) return self.immediate;
+    [self.tickets addObject:@((uintptr_t)token)];
+    if (self.inlineCompletion) [self.receiver l2capChannelWriteComplete:(id)self refcon:token status:noErr];
+    return noErr;
+}
+- (void)finish:(NSUInteger)i error:(IOReturn)error {
+    [self.receiver l2capChannelWriteComplete:(id)self refcon:(void *)self.tickets[i].unsignedLongLongValue status:error];
+}
+@end
+
+static void checkAsync(void) {
+    disconnected = NO;
+    Signaling *session = [Signaling new];
+    ControlledChannel *c = [ControlledChannel new];
+    c.receiver = session;
+    c.tickets = [NSMutableArray array];
+    session.media = (id)c;
+    MediaWrites *(^reset)(void) = ^{
+        [c.tickets removeAllObjects];
+        c.attempts = 0;
+        c.immediate = 0;
+        c.onceBusy = c.inlineCompletion = NO;
+        session.writer = [MediaWrites new];
+        session.writer.channel = (id)c;
+        return session.writer;
+    };
+    uint8_t data[10] = {0};
+    MediaWrites *w = reset();
+    for (unsigned i=0; i<MediaWindow; i++) assert([w submit:data length:sizeof data frames:100+i]);
+    assert(w.frames == 406 && w.completed == 0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        assert(c.attempts == MediaWindow);
+        [c finish:2 error:0];
+    });
+    assert([w submit:data length:sizeof data frames:50]);
+    assert(w.peak == MediaWindow && w.frames == 354 && w.completed == 1);
+    [c finish:2 error:kIOReturnError]; // duplicate after slot reuse
+    [session l2capChannelWriteComplete:(id)[NSObject new] refcon:(void *)1 status:kIOReturnError];
+    assert(!w.error && w.frames == 354);
+    [c finish:4 error:0];
+    [c finish:3 error:0];
+    [c finish:0 error:0];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0), ^{
+        [c finish:1 error:0];
+    });
+    assert([w drain] && w.completed == 5 && !w.frames);
+    w = reset();
+    c.onceBusy = c.inlineCompletion = YES;
+    assert([w submit:data length:sizeof data frames:50]);
+    assert(c.attempts == 2 && w.completed == 1 && [w drain]);
+    w = reset();
+    c.immediate = kIOReturnNotOpen;
+    assert(![w submit:data length:sizeof data frames:50] && !w.frames && w.error == kIOReturnNotOpen);
+    w = reset();
+    assert([w submit:data length:sizeof data frames:50]);
+    [c finish:0 error:kIOReturnError];
+    assert(![w drain] && !w.completed && w.error == kIOReturnError && c.attempts == 1);
+    w = reset();
+    assert([w submit:data length:sizeof data frames:50]);
+    assert(![w drain] && w.error == kIOReturnTimeout && c.attempts == 1);
+    [c finish:0 error:0];
+    assert(![w drain] && !w.completed);
+    w = reset();
+    assert([w submit:data length:sizeof data frames:50]);
+    [session l2capChannelClosed:(id)c];
+    assert(![w drain] && ![w submit:data length:sizeof data frames:50]);
+    disconnected = NO;
+    puts("PASS bounded writes, reordered, duplicate and inline completions, pressure, failure, timeout and disconnect");
+}
+
+static void checkStreamAcknowledgments(BOOL timeout) {
+    int pair[2];
+    int original = dup(STDIN_FILENO);
+    assert(original >= 0 && socketpair(AF_UNIX,SOCK_STREAM,0,pair) == 0);
+    assert(dup2(pair[0],STDIN_FILENO) == STDIN_FILENO);
+    close(pair[0]);
+    FakeChannel *channel = [FakeChannel new];
+    Signaling *session = [Signaling new];
+    session.media = (id)channel;
+    session.writer = [MediaWrites new];
+    channel.receiver = session;
+    channel.codec = LHDC;
+    channel.media = YES;
+    channel.mode = timeout ? NoReply : Accept;
+    channel.ackReader = pair[1];
+    framed = streaming = YES;
+    disconnected = NO;
+    assert(parseProfile(LHDC,48000,400));
+    for (int i=0; i<(timeout ? 1 : 2); ++i) {
+        uint16_t input[2 + 480*3] = {480, i ? 320 : UINT16_MAX};
+        assert(write(pair[1], input, sizeof input) == sizeof input);
+    }
+    shutdown(pair[1],SHUT_WR);
+    BOOL success = packets(LHDC, (id)channel, session.writer);
+    assert(success == !timeout);
+    char response[4];
+    ssize_t n = recv(pair[1],response,sizeof response,MSG_DONTWAIT);
+    if (timeout) assert(n == 2 && !memcmp(response,"RT",2) && mediaError == ProbeWriteTimeout);
+    else assert(n == 3 && !memcmp(response,"RSQ",3) && session.writer.completed == 2);
+    assert(dup2(original,STDIN_FILENO) == STDIN_FILENO);
+    close(original);
+    close(pair[1]);
+    framed = streaming = NO;
+}
+
 int main(void) {
     @autoreleasepool {
+        checkAsync();
+        checkStreamAcknowledgments(NO);
+        checkStreamAcknowledgments(YES);
+        puts("PASS first packet and bitrate ACK wait for writes, no success ACK on timeout");
         LinkTrend trend = {0};
         assert(parseProfile(LHDC, 96000, 0) && adaptiveV5 && kbps == 400);
         assert(v5Target(&trend,400,70,1.0,0,658) == 400);
