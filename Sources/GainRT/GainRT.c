@@ -5,7 +5,18 @@
 #include <math.h>
 
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2, "Lock-free atomics required");
+// Single producer (IOProc), single consumer (audio control queue). Indices
+// wrap modulo 2^32. The power-of-two capacity also divides that modulus.
+enum { fifoFrames = 16384 };
+typedef struct {
+    _Atomic(unsigned) read, write;
+    _Atomic(bool) overflow;
+    float samples[fifoFrames][2];
+} PCMQueue;
+
 struct MBGain {
+    PCMQueue *fifo;
+    _Atomic(bool) redirect;
     _Atomic(float) target;
     _Atomic(bool) invalid;
     _Atomic(unsigned) callbacks;
@@ -33,7 +44,45 @@ MBGain *MBGainCreate(float volume, double rate) {
     return s;
 }
 
-void MBGainFree(MBGain *s) { free(s); }
+void MBGainFree(MBGain *s) {
+    if (s) free(s->fifo);
+    free(s);
+}
+
+bool MBGainRedirect(MBGain *s, bool enabled) {
+    if (enabled && !s->fifo) {
+        s->fifo = calloc(1, sizeof(*s->fifo));
+        if (!s->fifo) return false;
+    }
+    // Retain the allocation until IOProc destruction so a concurrent render
+    // can finish. The consumer skips queued frames on the next activation.
+    if (enabled) {
+        atomic_store(&s->fifo->read, atomic_load(&s->fifo->write));
+        atomic_store(&s->fifo->overflow, false);
+    }
+    atomic_store_explicit(&s->redirect, enabled, memory_order_release);
+    return true;
+}
+
+bool MBGainOverflowed(MBGain *s) { return s->fifo && atomic_load(&s->fifo->overflow); }
+
+unsigned MBGainReadPCM24(MBGain *s, uint8_t *dst, unsigned maxFrames) {
+    PCMQueue *q = s->fifo;
+    if (!q || !dst || !atomic_load(&s->redirect)) return 0;
+    unsigned r = atomic_load_explicit(&q->read, memory_order_relaxed);
+    unsigned available = atomic_load_explicit(&q->write, memory_order_acquire) - r;
+    unsigned n = available < maxFrames ? available : maxFrames;
+    for (unsigned i=0; i<n; ++i) {
+        const float *frame = q->samples[(r+i) % fifoFrames];
+        for (unsigned ch=0; ch<2; ++ch) {
+            float x = isfinite(frame[ch]) ? frame[ch] : 0;
+            uint32_t word = (uint32_t)(int32_t)lrintf(fminf(8388607, fmaxf(-8388608, x*8388608)));
+            *dst++ = word; *dst++ = word >> 8; *dst++ = word >> 16;
+        }
+    }
+    atomic_store_explicit(&q->read, r+n, memory_order_release);
+    return n;
+}
 void MBGainSet(MBGain *s, float value) { atomic_store_explicit(&s->target, clamp(value), memory_order_relaxed); }
 bool MBGainFaulted(MBGain *s) { return atomic_load(&s->invalid); }
 unsigned MBGainCallbacks(MBGain *s) { return atomic_load_explicit(&s->callbacks, memory_order_relaxed); }
@@ -78,11 +127,32 @@ bool MBGainRender(MBGain *s, const AudioBufferList *in, AudioBufferList *out) {
         s->remaining = s->ramp;
         s->step = (target - s->current) / s->ramp;
     }
+    PCMQueue *q = atomic_load_explicit(&s->redirect, memory_order_acquire) ? s->fifo : NULL;
+    unsigned w = 0;
+    if (q) {
+        w = atomic_load_explicit(&q->write, memory_order_relaxed);
+        unsigned used = w - atomic_load_explicit(&q->read, memory_order_acquire);
+        if (used > fifoFrames || n > fifoFrames - used) {
+            atomic_store(&q->overflow, true);
+            atomic_store(&s->redirect, false);
+            q = NULL;
+        }
+    }
     for (unsigned i = 0; i < n; i++) {
         if (s->remaining) s->current = --s->remaining ? s->current + s->step : target;
-        ol[i*os] = s->current == 0 ? 0 : il[i*is] * s->current;
-        or[i*os] = s->current == 0 ? 0 : ir[i*is] * s->current;
+        float left = s->current == 0 ? 0 : il[i*is] * s->current;
+        float right = s->current == 0 ? 0 : ir[i*is] * s->current;
+        if (q) {
+            float *frame = q->samples[(w+i) % fifoFrames];
+            frame[0] = left;
+            frame[1] = right;
+            ol[i*os] = or[i*os] = 0;
+        } else {
+            ol[i*os] = left;
+            or[i*os] = right;
+        }
     }
+    if (q) atomic_store_explicit(&q->write, w+n, memory_order_release);
 #ifdef DEBUG
     if (fabsf(il[0]) == 0x1p-18f && ir[0] == -il[0] * 0.5f) {
         if (target == 0.4f && ol[0] == il[0]*target && or[0] == ir[0]*target) atomic_store(&s->marker, true);

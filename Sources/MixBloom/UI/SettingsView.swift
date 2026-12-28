@@ -90,25 +90,31 @@ private struct BluetoothSettings: View {
                         }
                     }
                     if !model.headphones.isEmpty {
-                        Picker("目标", selection: $model.testTarget) {
+                        Picker("测试设备", selection: $model.testTarget) {
                             Text("离线").tag("")
                             ForEach(model.headphones) { device in Text(device.name).tag(device.uid) }
                         }
                     }
-                }.disabled(model.testing)
+                }.disabled(model.testing || model.snapshot?.stream != nil)
                 HStack {
-                    if model.testing {
-                        ProgressView().controlSize(.small)
-                    } else if let result = model.testResult {
-                        Text(result).foregroundStyle(.secondary)
+                    if let stream = model.snapshot?.stream {
+                        Text(stream.deviceName).lineLimit(1)
+                        Spacer()
+                        Button("停止发送") { model.audio.stopStream() }
+                    } else {
+                        if model.testing {
+                            ProgressView().controlSize(.small)
+                        } else if let result = model.testResult {
+                            Text(result).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(model.testTarget.isEmpty ? "离线测试" : "发送 1 秒静音") { model.testCodec() }
+                            .disabled(model.testing)
+                            .help(model.testTarget.isEmpty ? "不连接耳机" : "可能短暂打断播放")
                     }
-                    Spacer()
-                    Button(model.testTarget.isEmpty ? "离线测试" : "发送 1 秒静音") { model.testCodec() }
-                        .disabled(model.testing)
-                        .help(model.testTarget.isEmpty ? "不连接耳机" : "可能短暂打断播放")
                 }
             } header: {
-                Text("编码测试").help("仅用于测试，不改变系统播放。")
+                Text("蓝牙编码 · 实验").help("右键应用可发送到耳机，需匹配输出采样率")
             }
         }.formStyle(.grouped)
     }

@@ -46,8 +46,9 @@ public struct Plan: Equatable, Sendable {
     public var route: Route
     public var gain: Float
 
-    public init?(_ rule: Rule, _ route: Route?) {
-        guard let gain = rule.gain, let route, !route.processes.isEmpty else { return nil }
+    public init?(_ rule: Rule, _ route: Route?, redirect: Bool = false) {
+        guard !rule.bypass, let route, !route.processes.isEmpty,
+              let gain = rule.gain ?? (redirect ? 1 : nil) else { return nil }
         self.route = route
         self.gain = gain
     }

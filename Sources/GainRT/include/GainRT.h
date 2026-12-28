@@ -5,6 +5,10 @@
 typedef struct MBGain MBGain;
 MBGain *MBGainCreate(float volume, double rate);
 void MBGainSet(MBGain *state, float volume);
+// Call on the control queue only. The callback never waits for the reader.
+bool MBGainRedirect(MBGain *state, bool enabled);
+unsigned MBGainReadPCM24(MBGain *state, uint8_t *destination, unsigned maxFrames);
+bool MBGainOverflowed(MBGain *state);
 void MBGainFree(MBGain *state);
 bool MBGainRender(MBGain *state, const AudioBufferList *input, AudioBufferList *output);
 bool MBGainFaulted(MBGain *state);

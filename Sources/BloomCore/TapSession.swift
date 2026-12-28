@@ -81,6 +81,17 @@ final class TapSession {
         lastProgress = .now()
     }
 
+    func redirect(_ enabled: Bool) -> Bool {
+        guard let state else { return false }
+        return MBGainRedirect(state, enabled)
+    }
+
+    func readPCM(_ bytes: inout [UInt8]) throws -> Int {
+        guard let state, !MBGainOverflowed(state) else { throw AudioError("蓝牙传输积压") }
+        let capacity = UInt32(bytes.count / 6)
+        return Int(MBGainReadPCM24(state, &bytes, capacity)) * 6
+    }
+
     func update(_ gain: Float) { if let state { MBGainSet(state, gain) } }
     #if DEBUG
     func marker(_ muted: Bool) -> Bool { state.map { MBGainMarker($0, muted) } ?? false }

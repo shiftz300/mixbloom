@@ -111,9 +111,17 @@ private struct AppRow: View {
     var body: some View {
         let rule = model.rules[app.id] ?? Rule()
         let error = model.snapshot?.failures[app.id]
+        let stream = model.snapshot?.stream
         HStack(spacing: 9) {
             Image(nsImage: model.icon(app.url)).resizable().frame(width: 28, height: 28)
             Text(app.name).lineLimit(1).truncationMode(.middle).help(app.name)
+            if let stream, stream.appID == app.id {
+                Button { model.audio.stopStream() } label: {
+                    Image(systemName: stream.sending ? "headphones" : "ellipsis")
+                }.buttonStyle(HoverButton())
+                    .help("\(stream.deviceName) · \(stream.codec) · 停止发送")
+                    .accessibilityLabel("停止蓝牙发送")
+            }
             Spacer(minLength: 0)
             if rule.bypass {
                 Button("Bypass") { model.update(app.id) { $0.bypass = false } }
@@ -136,6 +144,22 @@ private struct AppRow: View {
         }
         .padding(.horizontal, 9).frame(height: 39).contentShape(Rectangle())
         .contextMenu {
+            if stream?.appID == app.id {
+                Button("停止蓝牙发送") { model.audio.stopStream() }
+                Divider()
+            } else if stream == nil, !rule.bypass, let route = app.route, !model.headphones.isEmpty {
+                Menu("蓝牙发送 · \(model.profile.codec.title)（实验）") {
+                    if route.rate != Double(model.profile.rate) {
+                        Text("需在设置中选择 \(String(format: "%g", route.rate/1000)) kHz")
+                    } else {
+                        ForEach(model.headphones) { device in
+                            Button(device.name) { model.sendAudio(app, to: device) }
+                                .disabled(model.testing)
+                        }
+                    }
+                }
+                Divider()
+            }
             Button(rule.bypass ? "取消 Bypass" : "Bypass · 始终直通") {
                 model.update(app.id) { $0.bypass.toggle() }
             }

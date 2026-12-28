@@ -38,10 +38,19 @@ import BloomCore
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
-        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--check-loopback",
+        if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--watch-reopen",
            let pid = pid_t(CommandLine.arguments[2]) {
             DispatchQueue.global().async {
-                do { try loopbackCheck(pid); exit(0) }
+                let monitor = AudioCoordinator { _ in }
+                do { try monitor.watchReopen(pid: pid, peerID: CommandLine.arguments[3]); exit(0) }
+                catch { print("FAIL", error); exit(1) }
+            }
+            return
+        }
+        if CommandLine.arguments.count == 3, ["--check-loopback", "--check-hardware"].contains(CommandLine.arguments[1]),
+           let pid = pid_t(CommandLine.arguments[2]) {
+            DispatchQueue.global().async {
+                do { try loopbackCheck(pid, hardware: CommandLine.arguments[1] == "--check-hardware"); exit(0) }
                 catch { print("FAIL", error); exit(1) }
             }
             return

@@ -114,6 +114,12 @@ BlueBloom-LHDC 的 [SystemAudio.m](https://github.com/Ryan83602/bluebloom-lhdc/b
 
 本地应用内置按需运行的 CodecProbe 测试程序。设置页直接传入编码器、采样率及码率，默认只编码离线静音信号。选择已连接的耳机作为测试目标时，使用公开接口尝试协商和发送静音包。退出或超时后结束测试进程。编码器不接入日常系统播放，不加载上游驱动和私有蓝牙协议。
 
+### 实验性定向发送
+
+蓝牙设置选定编码、采样率与码率后，右键正在播放且未开启 Bypass 的应用，选择「蓝牙发送」和目标耳机。同一时间仅发送一个应用，路由不持久化。当前实现要求耳机已连接、有空闲端点且输出采样率完全一致。蓝牙由 macOS 占用时可能无法建立第二条通道，不会强制断开。此功能不会创建系统输出设备，也不接管全局音频。
+
+编码进程先协商、打开媒体通道并初始化编码器，主程序收到就绪消息后才将指定应用的 Tap 转到预分配的单生产者单消费者队列。增益只处理一次，正常发送时本地回放缓冲置零。控制队列读取 PCM 并转换为 24 位立体声整数，通过本地 socket 交给编码进程，不改采样率。首包提交后才显示发送状态。切换 Bypass、进程或路由改变、队列积压、发送失败或编码器退出时回到原路径。断开可能恢复外放。
+
 ## 6. 登录启动与授权
 
 「登录时打开 MixBloom」仅在右上角齿轮打开的设置页中提供。用户开启后使用 [SMAppService.mainApp](https://developer.apple.com/documentation/servicemanagement/smappservice/mainapp) 注册，关闭即注销。读回系统状态，待批准时提供系统设置入口。登录后只显示菜单栏图标，不打开窗口、不切换设备、不自动接管耳机。没有登录前的后台进程。
@@ -148,6 +154,7 @@ mixbloom/
 │   │   └── UI/{Panel,SettingsView}.swift
 │   ├── BloomCore/
 │   │   ├── Bluetooth.swift            # 编码参数及连接切换策略
+│   │   ├── BluetoothStream.swift      # 定向发送与编码器握手
 │   │   ├── HAL.swift                  # 设备与进程枚举、属性读写
 │   │   ├── Rules.swift                # 按应用保存规则与会话决策
 │   │   ├── AudioCoordinator.swift     # 监听、串行调度与资源回收
@@ -156,7 +163,7 @@ mixbloom/
 │   ├── GainRT/{GainRT.c,include/GainRT.h}
 │   └── Checks/main.swift
 ├── Resources/{Info.plist,Icon/Mark.png}
-├── Tests/SilentSource.c
+├── Tests/{SilentSource.c,DeviceReopen.c}
 ├── Experiments/Bluetooth/Probe.m
 ├── scripts/{build.sh,Icon.swift,smoke.sh,bluetooth.sh}
 ├── README.md
@@ -179,4 +186,21 @@ mixbloom/
 - 在 macOS 27.3.1 上构建、签名并打开原生面板。可枚举五个输出，XD05 Pro 为当前输出。未调整默认设备或硬件采样率。
 - 使用已有的 BlackHole 2ch 测试。三轮独立创建和回收都在回调中匹配到已知 PCM 标记，检查了左右声道 40% 增益与静音。并行打开和退出 Bypass 测试进程 20 轮，原会话身份保持，随后测试开启 Bypass 回收会话和关闭 Bypass 恢复增益。
 - 两个独立编码器均以 48 kHz、24 bit 双声道静音输入完成 48,000 帧离线编码与 RTP 封包。MTU 为 679 字节，LDAC 125 包，LHDC V5 100 包。设置页提供的 67 组参数均已通过离线编码测试。未进行耳机端解码与试听。
-- 未完成实体 DAC 与 Live 的 P0 验收、独占模式、睡眠唤醒、真实登录、真机蓝牙协商和长期播放。虚拟回环不能代替这些检查。
+- 通过 BlackHole 将测试进程的实时 PCM 经增益、环形队列、本地 socket 送进两种编码器。离线接收端确认首包，检查了编码器退出、主动停止、100% 释放和控制器重启。未验证耳机端收包和实际音量。
+- 在 XD05 Pro 和 MacBook Pro 扬声器分别运行 20 次无测试 Tap 的 HAL 重开，再各运行 20 次保持 40% 调音会话的 HAL 重开，80 次均成功。两台设备均为 96 kHz、512 帧，使用静音输出，FineTune 保持运行。基线只表示未启用测试 Tap。
+- Live 12.4.3 在原本没有输入和输出设备的状态下打开了一次 XD05 Pro，随后恢复 No Device。Live 显示 96 kHz、64 Samples。监视器确认 Live 与测试进程同设备，原调音会话保持。界面自动化中断，不能计为 20 轮 Live 验收。
+- 未完成 Live 多轮及跨采样率验收、独占模式、睡眠唤醒、真实登录、真机蓝牙协商和长期播放。
+
+### 复测命令
+
+调试包写到 `.build/integration`，不覆盖正在使用的发布版。所有调音规则仅用于测试进程，测试脚本不写硬件格式。
+
+```sh
+scripts/smoke.sh                         # 已安装 BlackHole 2ch 时运行
+scripts/smoke.sh --device "XD05 Pro"     # 仅支持无输入流的内置或 USB 输出
+scripts/smoke.sh --watch "XD05 Pro" com.ableton.live
+# 手动在目标应用中重开设备后，在另一终端停止监视
+touch .build/integration/stop-watch
+```
+
+最后一个命令只监视目标应用，测试进程发出全零 PCM，超时 15 分钟自动退出。

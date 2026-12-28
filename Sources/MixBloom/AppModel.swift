@@ -45,8 +45,14 @@ import UniformTypeIdentifiers
         }
     }
 
+    func sendAudio(_ app: AudioApp, to device: SoundDevice) {
+        guard !testing, snapshot?.stream == nil, rules[app.id]?.bypass != true else { return }
+        notice = nil
+        audio.startStream(app: app, device: device, profile: profile)
+    }
+
     func testCodec() {
-        guard !testing else { return }
+        guard !testing, snapshot?.stream == nil else { return }
         let target = testTarget
         let destination = headphones.first(where: { $0.uid == target })
         guard target.isEmpty || destination != nil else { testResult = "耳机已断开"; return }

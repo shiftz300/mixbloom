@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 config=${1:-release}
 swift build -c "$config" --product MixBloom
 bin="$(swift build -c "$config" --show-bin-path)"
-app="$PWD/dist/MixBloom.app"
+app="${BUILD_DESTINATION:-$PWD/dist}/MixBloom.app"
 mkdir -p "$app/Contents/"{MacOS,Resources}
 install -m 755 "$bin/MixBloom" "$app/Contents/MacOS/MixBloom"
 cp Resources/Info.plist "$app/Contents/"

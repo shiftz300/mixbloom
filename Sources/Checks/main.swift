@@ -3,6 +3,17 @@ import CoreAudio
 import BloomCore
 import GainRT
 
+if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--test-device" {
+    let inventory = Inventory()
+    let matches = inventory.outputs.filter { $0.name == CommandLine.arguments[2] }
+    guard matches.count == 1, let d = matches.first, d.supportsReopenTest,
+          !inventory.inputs.contains(where: { $0.id == d.id }) else { exit(2) }
+    print(d.id)
+    print(d.uid)
+    print(Int(d.sampleRate))
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--loopback-uid") {
     guard let device = Inventory().outputs.first(where: { $0.name == "BlackHole 2ch" && $0.symbol == "waveform" }) else { exit(1) }
     print(device.uid)
@@ -26,6 +37,8 @@ live.volume = 0.2
 live.bypass = true
 let original = Plan(safari, route)
 check(original?.route.processes == [19, 21], "process order stable")
+check(Plan(live, route, redirect: true) == nil, "Bypass always wins over Bluetooth")
+check(Plan(Rule(), route, redirect: true)?.gain == 1, "redirect without attenuation")
 check(Plan(live, route) == nil && original?.gain == 0.4, "same-device bypass and attenuation")
 safari.muted = true
 check(Plan(safari, route)?.gain == 0, "mute")
@@ -57,6 +70,16 @@ func renderChecks(_ hz: Double) {
                   pcm.suffix(n).allSatisfy { $0 == 0 }, "ramp to mute")
             MBGainSet(gain, 2)
             check(MBGainRender(gain, &input, &out) && pcm[2*n-2] == 0.5, "no boost")
+            check(MBGainRedirect(gain, true) && MBGainRender(gain, &input, &out) &&
+                  pcm.allSatisfy { $0 == 0 }, "redirect without local echo")
+            var packed = [UInt8](repeating: 0, count: n * 6)
+            check(MBGainReadPCM24(gain, &packed, UInt32(n)) == n &&
+                  Array(packed.prefix(6)) == [0, 0, 64, 0, 0, 224], "packed stereo PCM24 little-endian")
+            for _ in 0..<40 { _ = MBGainRender(gain, &input, &out) }
+            check(MBGainOverflowed(gain) && pcm[0] == 0.5, "backpressure restores local output")
+            check(MBGainRedirect(gain, true) && MBGainReadPCM24(gain, &packed, UInt32(n)) == 0,
+                  "no queued audio after restarting stream")
+            _ = MBGainRedirect(gain, false)
             input.mBuffers.mDataByteSize -= 8
             check(!MBGainRender(gain, &input, &out) && MBGainFaulted(gain) &&
                   pcm.allSatisfy { $0 == 0 }, "reject mismatched frames and clear output")

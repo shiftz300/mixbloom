@@ -98,6 +98,11 @@ public struct SoundDevice: Identifiable, Sendable {
     public let volume: Float?
     public let muted: Bool?
     let volumeProperty: Property?
+    public var sampleRate: Double { rate }
+    public var supportsReopenTest: Bool {
+        let transport = Property(id, kAudioDevicePropertyTransportType).number
+        return stream != nil && (transport == kAudioDeviceTransportTypeUSB || transport == kAudioDeviceTransportTypeBuiltIn)
+    }
     let rate: Double
     let stream: ID?
 

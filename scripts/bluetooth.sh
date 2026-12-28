@@ -25,7 +25,7 @@ cat > "$dir/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>CodecProbe</string>
 <key>CFBundleIdentifier</key><string>com.shiftz300.MixBloom.CodecProbe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>NSBluetoothAlwaysUsageDescription</key><string>仅对指定的已连接耳机验证蓝牙编码和静音传输。</string>
+<key>NSBluetoothAlwaysUsageDescription</key><string>测试编码或将所选应用的音频发送到指定耳机。</string>
 </dict></plist>
 PLIST
 codesign --force --sign "${CODE_SIGN_IDENTITY:--}" .build/CodecProbe.app
