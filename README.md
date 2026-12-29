@@ -1,18 +1,17 @@
 # MixBloom
 
-Control per-app volume and switch audio inputs and outputs from the macOS menu bar. MixBloom uses AppKit, SwiftUI, and Core Audio. No extra driver is required.
+Control per-app volume and switch audio inputs and outputs from the macOS menu bar.
 
-Right-click an app and choose **Bypass** to leave its audio untouched while adjusting other apps on the same device. MixBloom remembers volume, mute, and bypass settings across restarts.
+**No extra audio driver or virtual audio cable is required.** MixBloom uses Core Audio process taps and public Bluetooth APIs.
 
-Per-app volume requires macOS system audio recording permission. MixBloom never saves audio. Quitting or enabling Bypass can restore sound to a muted app.
+- Right-click an app to enable **Bypass**. Volume, mute, and bypass settings persist across restarts.
+- Choose **LHDC V5** or **LDAC** from a compatible headset’s menu. Both codecs are experimental.
 
-Use the sliders beside a Bluetooth headset to start **LDAC** or **LHDC V5**. MixBloom reconnects the headset and routes compatible apps on the default output at its native sample rate. Both codecs offer adaptive and fixed bitrates on the same link. Choose **系统** to return to macOS.
-
-This experimental route uses public Bluetooth APIs. The headset must advertise the selected codec. Calls can prevent switching. Bypassed apps stay on the original output, and disconnecting can resume speaker playback.
+Per-app mixing requires system audio recording permission. MixBloom never saves audio. Quitting or enabling Bypass can unmute apps.
 
 ## Build
 
-MixBloom targets macOS 14.2+. Build with Swift 6 and the Xcode Command Line Tools. The first build fetches the codec test dependencies.
+Requires macOS 14.2+, Swift 6, and Xcode Command Line Tools.
 
 ```sh
 scripts/build.sh
@@ -20,4 +19,9 @@ open dist/MixBloom.app
 swift run Checks
 ```
 
-[Architecture (中文)](docs/architecture.md) · [Apache-2.0](LICENSE)
+## Credits
+
+- [FineTune](https://github.com/ronitsingh10/FineTune) inspired the per-app mixer.
+- [Blue Bloom](https://github.com/Ryan83602/bluebloom-lhdc) informed the Bluetooth implementation. The build fetches the LHDC V5 and LDAC encoder sources from its repository.
+
+[Architecture (Chinese)](docs/architecture.md) · [Apache 2.0](LICENSE)
