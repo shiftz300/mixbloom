@@ -165,6 +165,15 @@ check(earbuds?.percent == 20 && earbuds?.detail.contains("90%") == true, "lower 
 check(HeadsetBattery.match(batteries, uid: "unknown", name: "Pair") == nil &&
       HeadsetBattery.match(batteries, uid: "unknown", name: "Empty")?.percent == 0,
       "hide ambiguous levels and preserve zero")
+let linkReport = "AoS 1, BtRt 224 Kbps, Codc AAC-LC, Freq ISM2.4, DvNm 'Pair', JtBf 150 ms"
+let link = SystemCodec.parse(linkReport, device: "Pair")
+check(link?.name == "AAC-LC" && link?.kbps == 224, "active headset codec and bitrate")
+check(SystemCodec.parse(linkReport, device: "Other") == nil &&
+      SystemCodec.parse(linkReport + "}, {" + linkReport, device: "Pair") == nil,
+      "ignore mismatched and ambiguous headset reports")
+check([("AoS 1", "AoS 0"), ("224", "0"), ("AAC-LC", "Unknown")].allSatisfy { key, value in
+    SystemCodec.parse(linkReport.replacingOccurrences(of: key, with: value), device: "Pair") == nil
+}, "hide idle or unknown codec reports")
 if CommandLine.arguments.contains("--profiles") {
     let url = URL(fileURLWithPath: "dist/MixBloom.app/Contents/Helpers/CodecProbe.app/Contents/MacOS/CodecProbe")
     var count = 0

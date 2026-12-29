@@ -2,10 +2,10 @@ import SwiftUI
 import AppKit
 import BloomCore
 
-@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+@MainActor final class Delegate: NSObject, NSApplicationDelegate {
     private let model = AppModel()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let popover = NSPopover()
+    private lazy var panel = StatusPanel(model: model) { [weak self] in self?.settings() }
     private var settingsWindow: NSWindow?
     private var currentSymbol = ""
     private var appearanceObserver: NSKeyValueObservation?
@@ -16,10 +16,6 @@ import BloomCore
         guard let url = Bundle.main.url(forResource: resource, withExtension: "icns"),
               let icon = NSImage(contentsOf: url) else { return }
         NSApp.applicationIconImage = icon
-        if let tabs = settingsWindow?.contentViewController as? NSTabViewController {
-            tabs.tabViewItems.first?.image = icon
-            settingsWindow?.toolbar?.items.first(where: { $0.label == "通用" })?.image = icon
-        }
     }
 
     private func displaySpeaker(_ output: SoundDevice?) {
@@ -27,11 +23,7 @@ import BloomCore
         let direct = stream?.output != nil && stream?.sending == true
         let level = direct ? stream?.volume : output?.volume
         let name = SpeakerSymbol.name(volume: level, muted: direct ? stream?.muted : output?.muted)
-        let volume = model.showVolume ? level : nil
-        let title = volume.map { " \(Int(($0 * 100).rounded()))%" } ?? ""
-        item.length = title.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
-        item.button?.title = title
-        item.button?.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        item.button?.appearsDisabled = !model.enabled
         guard name != currentSymbol else { return }
         currentSymbol = name
         let symbol = NSImage(systemSymbolName: name, accessibilityDescription: "MixBloom")
@@ -68,35 +60,47 @@ import BloomCore
         model.outputChanged = { [weak self] output in self?.displaySpeaker(output) }
         button?.toolTip = "MixBloom"
         button?.target = self
-        button?.action = #selector(toggle)
-        let host = NSHostingController(rootView: Panel(model: model) { [weak self] in self?.settings() })
-        host.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = host
-        popover.behavior = .transient
-        popover.delegate = self
+        button?.action = #selector(statusClick(_:))
+        button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
-        model.audio.start(model.rules)
+        model.audio.start(model.rules, enabled: model.enabled)
         if CommandLine.arguments.contains("--panel") { toggle() }
         if CommandLine.arguments.contains("--settings") { settings() }
     }
 
-    func popoverWillShow(_ notification: Notification) { model.panelVisible = true }
-    func popoverDidClose(_ notification: Notification) { model.panelVisible = false }
+    @objc private func sleeping() { panel.dismiss(); model.endTest(); model.audio.stop() }
+    @objc private func waking() { model.resetBluetooth(); model.audio.start(model.rules, enabled: model.enabled) }
+    @objc private func statusClick(_ button: NSStatusBarButton) {
+        guard let event = NSApp.currentEvent,
+              event.type == .rightMouseUp || event.modifierFlags.contains(.control) else {
+            toggle()
+            return
+        }
+        panel.dismiss()
+        let menu = makeStatusMenu(enabled: model.enabled, target: self, action: #selector(changeEnabled(_:)))
+        guard let window = button.window else { return }
+        let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+        // No status-bar view here: AppKit otherwise applies the bar's tint.
+        button.highlight(true)
+        defer { button.highlight(false) }
+        menu.popUp(positioning: nil, at: NSPoint(x: rect.maxX - menu.size.width, y: rect.minY - 4), in: nil)
+    }
 
-    @objc private func sleeping() { model.endTest(); model.audio.stop() }
-    @objc private func waking() { model.resetBluetooth(); model.audio.start(model.rules) }
-    @objc private func toggle() {
+    @objc private func changeEnabled(_ sender: NSSwitch) {
+        model.setEnabled(sender.state == .on)
+    }
+
+    private func toggle() {
         guard let button = item.button else { return }
-        if popover.isShown { popover.performClose(nil); return }
+        if panel.isVisible { panel.dismiss(); return }
         model.audio.rescan()
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        panel.show(below: button)
     }
 
     private func settings() {
-        popover.performClose(nil)
+        panel.dismiss()
         if settingsWindow == nil {
             let window = makeSettingsWindow(model: model)
             window.styleMask = [.titled, .closable, .miniaturizable]
@@ -111,7 +115,7 @@ import BloomCore
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !popover.isShown { toggle() }
+        if !panel.isVisible { toggle() }
         return true
     }
 

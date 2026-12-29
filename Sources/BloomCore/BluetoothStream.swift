@@ -7,6 +7,7 @@ public struct StreamStatus: Sendable {
     public let deviceUID: String?
     public let deviceName: String
     public let codec: String
+    public let bitrate: Int?
     public let sending: Bool
     public let output: SoundDevice?
     public let profile: CodecProfile
@@ -47,9 +48,12 @@ final class BluetoothStream {
     private(set) var ready = false
     var redirected = false
     private(set) var sending = false
+    private(set) var bitrate: Int?
+    private var reply = [UInt8](repeating: 0, count: 3)
+    private var received = 0
 
     var status: StreamStatus {
-        StreamStatus(appID: appID, deviceUID: target, deviceName: deviceName, codec: profile.codec.title,
+        StreamStatus(appID: appID, deviceUID: target, deviceName: deviceName, codec: profile.codec.title, bitrate: bitrate,
                      sending: sending && !closing, output: output, profile: profile, closing: closing,
                      volume: volume, muted: muted)
     }
@@ -103,8 +107,9 @@ final class BluetoothStream {
 
     // R: negotiated and initialized. S: first media write completed.
     func poll() throws {
-        var code: UInt8 = 0
-        let result = recv(socket.fileDescriptor, &code, 1, 0)
+        let result = reply.withUnsafeMutableBytes { bytes in
+            recv(socket.fileDescriptor, bytes.baseAddress!.advanced(by: received), bytes.count - received, 0)
+        }
         if !child.isRunning {
             throw AudioError(CodecProbe.failure(child.terminationStatus))
         }
@@ -114,16 +119,27 @@ final class BluetoothStream {
             throw AudioError("蓝牙连接已断开")
         }
         if result < 0 && errno != EAGAIN && errno != EINTR { throw AudioError("传输通道断开") }
-        if result == 1 {
+        if result > 0 { received += result }
+        if received == reply.count {
+            received = 0
+            let code = reply[0]
+            let kbps = (Int(reply[1]) << 8) | Int(reply[2])
             switch code {
             case 82 where !ready:
                 ready = true
                 lastProgress = .now()
-            case 83 where ready: sending = true
+            case 83 where ready && !sending && kbps > 0:
+                bitrate = kbps
+                sending = true
+            case 66 where sending && kbps > 0: bitrate = kbps // B: adaptive tier
             case 84: throw AudioError(CodecProbe.failure(17)) // T: missing media completion
             case 81, 70: // Q = first packet at new quality, F = prior quality retained
                 guard let next = adjustment else { throw AudioError("码率响应无效") }
-                if code == 81 { profile = next } else { adjustmentRejected = true }
+                if code == 81 {
+                    guard sending, kbps > 0 else { throw AudioError("码率响应无效") }
+                    profile = next
+                    bitrate = kbps
+                } else { adjustmentRejected = true }
                 adjustment = nil
             default: throw AudioError("编码器响应无效")
             }

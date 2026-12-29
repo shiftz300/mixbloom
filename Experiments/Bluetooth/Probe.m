@@ -218,6 +218,20 @@ static unsigned ldacPrefix(const uint8_t *data, unsigned length, unsigned capaci
     return used;
 }
 
+// Fixed-size status records on the return half of the local PCM socket.
+// A bitrate is the active encoder tier in kbps, not Bluetooth link speed.
+static BOOL reportStatus(uint8_t code, unsigned bitrate) {
+    uint8_t record[] = {code, (uint8_t)(bitrate >> 8), (uint8_t)bitrate};
+    size_t sent = 0;
+    while (sent < sizeof record) {
+        ssize_t n = write(STDIN_FILENO, record + sent, sizeof record - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return NO;
+        sent += (size_t)n;
+    }
+    return YES;
+}
+
 static BOOL packets(Codec codec, IOBluetoothL2CAPChannel *channel, MediaWrites *writer) {
     writer.channel = channel;
     const unsigned mtu = channel ? MIN(channel.outgoingMTU, 1000) : 679;
@@ -250,7 +264,8 @@ static BOOL packets(Codec codec, IOBluetoothL2CAPChannel *channel, MediaWrites *
     if (!block || block > 960) goto end;
     double start = NSProcessInfo.processInfo.systemUptime;
     mediaError = ProbeLink;
-    if (streaming && write(STDIN_FILENO, "R", 1) != 1) goto end;
+    if (streaming && !reportStatus('R',0)) goto end;
+    unsigned reported = 0;
     BOOL acknowledged = NO, boundary = YES, qualityAck = NO;
     LinkTrend trend = {0};
     uint64_t trimmed = 0;
@@ -296,7 +311,7 @@ static BOOL packets(Codec codec, IOBluetoothL2CAPChannel *channel, MediaWrites *
                             qualityAck = YES;
                         }
                     }
-                    if (!qualityAck && write(STDIN_FILENO,"F",1)!=1) goto end;
+                    if (!qualityAck && !reportStatus('F',0)) goto end;
                 }
                 double now = NSProcessInfo.processInfo.systemUptime;
                 queued += writer.frames;
@@ -362,15 +377,16 @@ static BOOL packets(Codec codec, IOBluetoothL2CAPChannel *channel, MediaWrites *
                 frames -= samples;
             } while (offset < endOffset);
             boundary = YES;
-            // S and Q confirm completion, not just admission to the queue.
-            if (channel && streaming && (!acknowledged || qualityAck) && ![writer drain]) goto end;
-            if (qualityAck) {
-                if (write(STDIN_FILENO,"Q",1)!=1) goto end;
-                qualityAck = NO;
-            }
-            if (streaming && !acknowledged) {
-                if (write(STDIN_FILENO, "S", 1) != 1) goto end;
-                acknowledged = YES;
+            if (streaming) {
+                unsigned current = ldac ? ldac_a2dp_bitrate_kbps(ldac) : kbps;
+                if (!acknowledged || qualityAck || reported != current) {
+                    // Never publish a new tier until its media writes complete.
+                    if (channel && ![writer drain]) goto end;
+                    if (!reportStatus(!acknowledged ? 'S' : qualityAck ? 'Q' : 'B',current)) goto end;
+                    reported = current;
+                    acknowledged = YES;
+                    qualityAck = NO;
+                }
             }
         }
     }
@@ -387,7 +403,7 @@ end:
         mediaError = ProbeWriteTimeout;
         // The signaling client may spend seconds restoring native audio.
         // Report the failure before the host's general watchdog fires.
-        if (streaming) (void)write(STDIN_FILENO,"T",1);
+        if (streaming) (void)reportStatus('T',0);
     }
     if (ldac) ldac_a2dp_close(ldac);
     if (v5) lhdcv5_enc_free(v5);

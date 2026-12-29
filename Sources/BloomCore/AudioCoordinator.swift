@@ -27,6 +27,7 @@ public final class AudioCoordinator: @unchecked Sendable {
     private var fixtureOnly: String?
     #endif
     private var stopped = true
+    private var processingEnabled = true
     private var watchdog: DispatchSourceTimer?
     private var stream: BluetoothStream?
     private var queuedOutput: (SoundDevice, CodecProfile, Float, Bool)?
@@ -36,10 +37,24 @@ public final class AudioCoordinator: @unchecked Sendable {
         self.deliver = deliver
     }
 
-    public func start(_ values: Rules) {
+    public func start(_ values: Rules, enabled: Bool = true) {
         queue.async {
+            self.processingEnabled = enabled
             self.rules = values
             self.stopped = false
+            self.refresh()
+        }
+    }
+
+    // Keep HAL observation and native device controls alive. Only a custom
+    // LHDC/LDAC sender owns a Bluetooth link that needs handing back.
+    public func setProcessingEnabled(_ enabled: Bool) {
+        queue.async {
+            self.processingEnabled = enabled
+            if !enabled {
+                self.queuedOutput = nil
+                self.finishStream()
+            }
             self.refresh()
         }
     }
@@ -200,7 +215,7 @@ public final class AudioCoordinator: @unchecked Sendable {
             }
         }
         var plans: [String: Plan] = [:]
-        for app in inventory.apps {
+        for app in inventory.apps where processingEnabled {
             #if DEBUG
             if let fixtureOnly, fixtureOnly != app.id { continue }
             #endif
@@ -228,7 +243,7 @@ public final class AudioCoordinator: @unchecked Sendable {
 
     public func startStream(app: AudioApp, device: SoundDevice, profile: CodecProfile) {
         queue.async {
-            guard !self.stopped, self.stream == nil else { return }
+            guard !self.stopped, self.processingEnabled, self.stream == nil else { return }
             let inventory = Inventory()
             guard let route = app.route,
                   inventory.apps.first(where: { $0.id == app.id })?.route == route,
@@ -245,7 +260,7 @@ public final class AudioCoordinator: @unchecked Sendable {
 
     public func selectCodec(_ profile: CodecProfile, for device: SoundDevice) {
         queue.async {
-            guard !self.stopped else { return }
+            guard !self.stopped, self.processingEnabled else { return }
             if let current = self.stream {
                 guard current.output?.uid == device.uid, !current.closing else { return }
                 guard current.profile != profile else { return }
@@ -300,6 +315,7 @@ public final class AudioCoordinator: @unchecked Sendable {
                 let wasReady = current.ready
                 let wasSending = current.sending
                 let previous = current.profile
+                let oldBitrate = current.bitrate
                 try current.poll()
                 guard current.ready else { return }
                 if direct {
@@ -312,7 +328,7 @@ public final class AudioCoordinator: @unchecked Sendable {
                     if current.adjustmentRejected {
                         current.adjustmentRejected = false
                         self.refresh("耳机不支持该码率")
-                    } else if current.sending != wasSending || current.profile != previous { self.refresh() }
+                    } else if current.sending != wasSending || current.profile != previous || current.bitrate != oldBitrate { self.refresh() }
                     guard !current.closing else { return }
                     try current.pumpOutput(self.sessions)
                     return
@@ -329,7 +345,7 @@ public final class AudioCoordinator: @unchecked Sendable {
                     self.transferTimer?.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
                 }
                 try current.pump(session)
-                if current.sending != wasSending { self.refresh() }
+                if current.sending != wasSending || current.bitrate != oldBitrate { self.refresh() }
             } catch {
                 self.finishStream()
                 self.refresh(String(describing: error))
@@ -598,6 +614,7 @@ extension AudioCoordinator {
                 Thread.sleep(forTimeInterval: 0.02)
             }
             guard queue.sync(execute: { stream?.sending == true }) else { throw AudioError("Missing encoder ACK") }
+            guard queue.sync(execute: { (stream?.bitrate ?? 0) > 0 }) else { throw AudioError("Missing encoder bitrate") }
             if !hardware, codec == .ldac, let selected {
                 try verifyPendingBypass(peer, on: route, fixture: bypassID, source: sourceID, original: selected)
             }
@@ -629,6 +646,28 @@ extension AudioCoordinator {
                 throw AudioError("Did not restore local playback")
             }
             print("PASS \(codec.title) live PCM → encoder → offline sink, original session retained")
+        }
+        if !hardware {
+            let original = Inventory().outputs.filter(\.isBluetooth).map(\.id)
+            var profile = CodecProfile()
+            profile.rate = Int(route.rate)
+            try queue.sync { try beginStream(sourceID, route, nil, profile) }
+            setProcessingEnabled(false)
+            rescan()
+            guard queue.sync(execute: {
+                !stopped && !processingEnabled && sessions.isEmpty && stream == nil && queuedOutput == nil &&
+                !observers.isEmpty && rules[sourceID] == active
+            }) else { throw AudioError("Switch failed to release processing and retain rules") }
+            setProcessingEnabled(true)
+            let deadline = DispatchTime.now() + .seconds(2)
+            while !queue.sync(execute: { sessions[sourceID]?.marker(false) == true }) {
+                if DispatchTime.now() >= deadline { throw AudioError("Switch failed to restore saved gain") }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            guard Inventory().outputs.filter(\.isBluetooth).map(\.id) == original else {
+                throw AudioError("Native Bluetooth output changed during processing switch")
+            }
+            print("PASS processing switch releases custom sender and taps, preserves native outputs and restores gain")
         }
         active.volume = 1
         setRule(sourceID, rule: active)

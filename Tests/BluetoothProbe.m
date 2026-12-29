@@ -54,10 +54,11 @@ typedef NS_ENUM(unsigned, Mode) { Accept, InUse, Incompatible, Reject, SmallMTU,
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         assert(!self.closed && !memcmp(data, expected.bytes, length));
         if (self.ackReader > 0) {
-            char signals[4];
+            uint8_t signals[9];
             ssize_t n = recv(self.ackReader, signals, sizeof signals, MSG_PEEK|MSG_DONTWAIT);
             // R is immediate, S and Q must follow the corresponding completions.
-            assert(n == self.packets && !memcmp(signals,"RS",n));
+            const uint8_t expectedSignals[] = {'R',0,0,'S',1,144};
+            assert(n == 3*self.packets && n <= sizeof expectedSignals && !memcmp(signals,expectedSignals,n));
         }
         [self.receiver l2capChannelWriteComplete:(id)self refcon:token status:noErr];
     });
@@ -283,10 +284,12 @@ static void checkStreamAcknowledgments(BOOL timeout) {
     shutdown(pair[1],SHUT_WR);
     BOOL success = packets(LHDC, (id)channel, session.writer);
     assert(success == !timeout);
-    char response[4];
+    uint8_t response[10];
     ssize_t n = recv(pair[1],response,sizeof response,MSG_DONTWAIT);
-    if (timeout) assert(n == 2 && !memcmp(response,"RT",2) && mediaError == ProbeWriteTimeout);
-    else assert(n == 3 && !memcmp(response,"RSQ",3) && session.writer.completed == 2);
+    const uint8_t failed[] = {'R',0,0,'T',0,0};
+    const uint8_t ok[] = {'R',0,0,'S',1,144,'Q',1,64}; // 400 -> 320 kbps
+    if (timeout) assert(n == sizeof failed && !memcmp(response,failed,n) && mediaError == ProbeWriteTimeout);
+    else assert(n == sizeof ok && !memcmp(response,ok,n) && session.writer.completed == 2);
     assert(dup2(original,STDIN_FILENO) == STDIN_FILENO);
     close(original);
     close(pair[1]);

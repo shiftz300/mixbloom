@@ -7,6 +7,12 @@ if [[ ! -d "$upstream" ]]; then
     git clone --depth=1 --branch v1.1.3 https://github.com/Ryan83602/bluebloom-lhdc.git "$upstream"
 fi
 [[ "$(git -C "$upstream" rev-parse HEAD)" == "$revision" ]]
+minimum="$(plutil -extract LSMinimumSystemVersion raw Resources/Info.plist)"
+bluetooth_minimum="$(sed -n 's/^common --macos_minimum_os=//p' "$upstream/.bazelrc")"
+if [[ -z "$bluetooth_minimum" || "$(printf '%s\n' "$minimum" "$bluetooth_minimum" | sort -V | tail -1)" != "$minimum" ]]; then
+    echo "MixBloom must target at least the Bluetooth backend's macOS minimum ($bluetooth_minimum)." >&2
+    exit 1
+fi
 ldac="$upstream/third_party/libldac"
 v5="$upstream/third_party/liblhdcv5"
 dir=.build/CodecProbe.app/Contents
@@ -22,7 +28,7 @@ elif [[ "${1:-}" == --check-transport ]]; then
     binary=.build/CheckBluetooth
 fi
 mkdir -p "$dir/MacOS" "$dir/Resources"
-clang -mmacosx-version-min=14.2 -O2 -ffp-contract=off -fwrapv -fobjc-arc -framework Foundation -framework IOBluetooth -framework CoreAudio \
+clang -mmacosx-version-min="$minimum" -Werror=unguarded-availability -O2 -ffp-contract=off -fwrapv -fobjc-arc -framework Foundation -framework IOBluetooth -framework CoreAudio \
     -I"$ldac" -I"$ldac/inc" -I"$ldac/abr/inc" -I"$v5/include" \
     "$ldac"/{src/ldaclib.c,src/ldacBT.c,abr/src/ldacBT_abr.c,ldac_a2dp.c} \
     "$v5"/src/*.c "$source_file" -o "$binary"
@@ -32,11 +38,12 @@ for library in libldac liblhdcv5; do
     cp "$upstream/third_party/$library/"{LICENSE,NOTICE,VERSION} "$dir/Resources/$library/"
 done
 cp "$upstream/LICENSE" "$dir/Resources/BlueBloom-LICENSE"
-cat > "$dir/Info.plist" <<'PLIST'
+cat > "$dir/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>CodecProbe</string>
 <key>CFBundleIdentifier</key><string>com.shiftz300.MixBloom.CodecProbe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>LSMinimumSystemVersion</key><string>$minimum</string>
 <key>NSBluetoothAlwaysUsageDescription</key><string>切换编码时会重连所选耳机并发送应用音频。</string>
 </dict></plist>
 PLIST

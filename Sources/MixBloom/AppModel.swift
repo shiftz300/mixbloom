@@ -5,14 +5,22 @@ import ServiceManagement
 import UniformTypeIdentifiers
 
 @MainActor @Observable final class AppModel {
+    private(set) var enabled = UserDefaults.standard.object(forKey: "mixBloomEnabled") as? Bool ?? true
+
+    func setEnabled(_ value: Bool) {
+        guard value != enabled else { return }
+        enabled = value
+        UserDefaults.standard.set(value, forKey: "mixBloomEnabled")
+        if !value { endTest() }
+        notice = nil
+        audio.setProcessingEnabled(value)
+    }
+
     var snapshot: Snapshot?
     var panelVisible = false
-    var showVolume = UserDefaults.standard.bool(forKey: "showVolume") {
-        didSet {
-            UserDefaults.standard.set(showVolume, forKey: "showVolume")
-            outputChanged?(snapshot?.inventory.outputs.first(where: \.selected))
-        }
-    }
+    // Keep the last report across menu openings, but never across connections.
+    private(set) var batteries: [String: HeadsetBattery] = [:]
+    private(set) var nativeCodecs: [String: SystemCodec] = [:]
     var autoBluetooth = UserDefaults.standard.bool(forKey: "autoBluetooth") {
         didSet { UserDefaults.standard.set(autoBluetooth, forKey: "autoBluetooth") }
     }
@@ -43,8 +51,40 @@ import UniformTypeIdentifiers
 
     var headphones: [SoundDevice] { outputs.filter(\.isBluetooth) }
 
+    var systemHeadset: SoundDevice? {
+        guard snapshot?.stream == nil,
+              let selected = headphones.first(where: \.selected),
+              headphones.filter({ $0.name == selected.name }).count == 1 else { return nil }
+        return selected
+    }
+
+    private var batteryDevices: [SoundDevice] {
+        headphones + (snapshot?.inventory.inputs.filter(\.isBluetooth) ?? [])
+    }
+
+    func refreshHeadsets() async {
+        guard panelVisible, !headphones.isEmpty else { return }
+        let selected = systemHeadset
+        while !Task.isCancelled && panelVisible {
+            let entries = await Task.detached(priority: .utility) { HeadsetBattery.read() }.value
+            guard !Task.isCancelled, panelVisible else { return }
+            for device in batteryDevices {
+                if let battery = HeadsetBattery.match(entries, uid: device.uid, name: device.name),
+                   battery != batteries[device.uid] {
+                    batteries[device.uid] = battery
+                }
+            }
+            if let selected {
+                let link = await Task.detached(priority: .utility) { SystemCodec.read(device: selected.name) }.value
+                guard !Task.isCancelled, panelVisible, systemHeadset?.uid == selected.uid else { return }
+                if let link, nativeCodecs[selected.uid] != link { nativeCodecs[selected.uid] = link }
+            }
+            try? await Task.sleep(for: .seconds(selected == nil ? 60 : 15))
+        }
+    }
+
     func chooseCodec(_ device: SoundDevice, _ choice: CodecProfile.Codec?, bitrate: Int? = nil) {
-        guard !testing else { return }
+        guard enabled, !testing else { return }
         notice = nil
         guard let choice else { audio.stopStream(); return }
         var requested = profiles[device.uid]
@@ -55,6 +95,8 @@ import UniformTypeIdentifiers
     }
 
     func resetBluetooth() {
+        batteries.removeAll()
+        nativeCodecs.removeAll()
         switcher = BluetoothSwitch()
         testTarget = ""
     }
@@ -69,6 +111,13 @@ import UniformTypeIdentifiers
         outputChanged?(update.inventory.outputs.first(where: \.selected))
         if let message = update.message { notice = message }
         let ids = Set(headphones.map(\.uid))
+        if !batteries.isEmpty {
+            let connected = Set(batteryDevices.map(\.uid))
+            for uid in batteries.keys where !connected.contains(uid) { batteries[uid] = nil }
+        }
+        for uid in nativeCodecs.keys where !ids.contains(uid) || uid == update.stream?.deviceUID {
+            nativeCodecs[uid] = nil
+        }
         if !testTarget.isEmpty && !ids.contains(testTarget) { testTarget = "" }
         if let uid = switcher.connected(ids, enabled: autoBluetooth && previous?.output == nil && update.stream?.output == nil),
            let newDevice = headphones.first(where: { $0.uid == uid && !$0.selected }) {
@@ -77,13 +126,13 @@ import UniformTypeIdentifiers
     }
 
     func sendAudio(_ app: AudioApp, to device: SoundDevice) {
-        guard !testing, snapshot?.stream == nil, rules[app.id]?.bypass != true else { return }
+        guard enabled, !testing, snapshot?.stream == nil, rules[app.id]?.bypass != true else { return }
         notice = nil
         audio.startStream(app: app, device: device, profile: profiles[device.uid])
     }
 
     func testCodec() {
-        guard !testing, snapshot?.stream == nil else { return }
+        guard enabled, !testing, snapshot?.stream == nil else { return }
         let target = testTarget
         let destination = headphones.first(where: { $0.uid == target })
         guard target.isEmpty || destination != nil else { testResult = "耳机已断开"; return }

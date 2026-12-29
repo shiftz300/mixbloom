@@ -1,8 +1,8 @@
 #if DEBUG
-import SwiftUI
+import AppKit
 import BloomCore
 
-// Explicit hardware test only. Use the actual SwiftUI menu, isolated preferences
+// Explicit hardware test only. Use the actual AppKit menu, isolated preferences
 // and a zero PCM fixture. The coordinator excludes every other client.
 @available(macOS 14.4, *)
 @MainActor
@@ -37,11 +37,10 @@ func checkCodecMenu(name: String, codec: String, fixture: String) -> Bool {
     defer { if job.isRunning { job.terminate() } }
     run(0.8)
     func select(_ title: String) -> Bool {
-        let menu = NSHostingMenu(rootView: CodecActions(device: device, model: model))
-        menu.update()
-        run(0.15)
-        guard let i = menu.items.firstIndex(where: { $0.title == title && $0.isEnabled }) else { return false }
-        menu.performActionForItem(at: i)
+        let menu = makeCodecMenu(device: device, model: model)
+        let menus = [menu] + menu.items.compactMap(\.submenu)
+        guard let owner = menus.first(where: { $0.item(withTitle: title)?.isEnabled == true }) else { return false }
+        owner.performActionForItem(at: owner.indexOfItem(withTitle: title))
         print("SELECT", title)
         return true
     }
@@ -63,7 +62,8 @@ func checkCodecMenu(name: String, codec: String, fixture: String) -> Bool {
         passed = passed && wait(2) { model.audio.silentSourceRedirected }
         let quality = choice == .ldac ? model.profiles[device.uid].bitrates[1] : 320
         passed = passed && select("\(quality) kbps") && wait(3) {
-            model.audio.silentSourceRedirected && model.snapshot?.stream?.profile.bitrate == quality
+            model.audio.silentSourceRedirected && model.snapshot?.stream?.profile.bitrate == quality &&
+                model.snapshot?.stream?.bitrate == quality
         }
         run(2)
         passed = passed && model.audio.silentSourceRedirected && select("系统")

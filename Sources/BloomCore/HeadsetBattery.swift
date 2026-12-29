@@ -1,7 +1,7 @@
 import Foundation
 
 // Read the system's cached accessory report. No pairing, scanning or HFP session.
-public struct HeadsetBattery: Sendable {
+public struct HeadsetBattery: Equatable, Sendable {
     private let name: String
     private let address: String?
     public let percent: Int
@@ -60,5 +60,52 @@ public struct HeadsetBattery: Sendable {
             job.waitUntilExit()
             return job.terminationStatus == 0 ? parse(data) : []
         } catch { return [] }
+    }
+}
+
+// A macOS-owned output exposes PCM to HAL. Its wireless codec is available
+// on some OS versions in the controller report produced by system_profiler.
+// Accept a single active, named entry only. Never infer a codec from PCM.
+public struct SystemCodec: Equatable, Sendable {
+    public let name: String
+    public let kbps: Int
+
+    public static func parse(_ report: String, device: String) -> Self? {
+        guard !device.isEmpty, device != "<private>" else { return nil }
+        let pattern = #"AoS\s+1,\s*BtRt\s+(\d{1,4})\s+Kbps,\s*Codc\s+([\w .+-]{1,24}),[^\]}]*?DvNm\s+'(.*?)',\s*JtBf"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let source = report as NSString
+        let matches = regex.matches(in: report, range: NSRange(location: 0, length: source.length))
+            .filter { source.substring(with: $0.range(at: 3)) == device }
+        guard matches.count == 1, let row = matches.first,
+              let kbps = Int(source.substring(with: row.range(at: 1))), kbps > 0 else { return nil }
+        let codec = source.substring(with: row.range(at: 2))
+        guard codec.lowercased() != "unknown" else { return nil }
+        return Self(name: codec, kbps: kbps)
+    }
+
+    // Called on the utility queue immediately after the accessory report.
+    // Missing diagnostics or restricted access just leave the label empty.
+    public static func read(device: String) -> Self? {
+        let job = Process()
+        job.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+        job.arguments = ["show", "--last", "3s", "--style", "ndjson", "--predicate",
+                         #"process == "bluetoothd" AND eventMessage CONTAINS "AuLQ" AND eventMessage CONTAINS "BtRt""#]
+        let output = Pipe()
+        job.standardOutput = output
+        job.standardError = FileHandle.nullDevice
+        do {
+            try job.run()
+            let data = try output.fileHandleForReading.readToEnd() ?? Data()
+            job.waitUntilExit()
+            guard job.terminationStatus == 0 else { return nil }
+            for line in data.split(separator: 10).reversed() {
+                if let event = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                   let report = event["eventMessage"] as? String, report.contains("AuLQ") {
+                    return parse(report, device: device)
+                }
+            }
+        } catch { return nil }
+        return nil
     }
 }

@@ -2,7 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 config=${1:-release}
-swift build -c "$config" --product MixBloom
+# Keep the linked SDK distinct from the deployment target. AppKit uses
+# the linked SDK to choose the native control appearance.
+minimum="$(plutil -extract LSMinimumSystemVersion raw Resources/Info.plist)"
+sdk="$(xcrun --sdk macosx --show-sdk-version)"
+swift build -c "$config" --product MixBloom \
+    -Xlinker -platform_version -Xlinker macos -Xlinker "$minimum" -Xlinker "$sdk"
 bin="$(swift build -c "$config" --show-bin-path)"
 app="${BUILD_DESTINATION:-$PWD/dist}/MixBloom.app"
 mkdir -p "$app/Contents/"{MacOS,Resources}
