@@ -18,7 +18,7 @@ Requires macOS 14.2+, Swift 6, and Xcode Command Line Tools.
 ```sh
 scripts/build.sh
 open dist/MixBloom.app
-swift run Checks
+swift run -c release Checks --profiles
 ```
 
 Each push to `main` tags the next patch and publishes a ZIP and SHA-256 checksum. Push a `vX.Y.Z` tag to select a version explicitly.

@@ -80,7 +80,7 @@ jobs:
           test "$(uname -m)" = arm64
           swift --version
           MIXBLOOM_VERSION="${TAG#v}" MIXBLOOM_BUILD="$((GITHUB_RUN_NUMBER + 3))" scripts/build.sh
-          swift run Checks --profiles
+          swift run -c release Checks --profiles
           scripts/bluetooth.sh --check-transport
       - name: Package and verify
         shell: bash
