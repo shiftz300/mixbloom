@@ -436,7 +436,7 @@ struct Panel: View {
             HStack {
                 Text("MixBloom").font(.headline)
                 Spacer()
-                Toggle("MixBloom", isOn: Binding(get: { model.enabled }, set: model.setEnabled))
+                Toggle("MixBloom", isOn: Binding(get: { model.enabled }, set: { model.setEnabled($0) }))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.regular)

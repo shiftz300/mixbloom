@@ -69,7 +69,7 @@ private struct GeneralSettings: View {
             HStack {
                 Toggle("登录时打开", isOn: Binding(
                     get: { model.login == .enabled || model.login == .requiresApproval },
-                    set: model.setLogin))
+                    set: { model.setLogin($0) }))
                 if model.login == .requiresApproval {
                     Button("打开登录项设置") { SMAppService.openSystemSettingsLoginItems() }
                         .controlSize(.small)
