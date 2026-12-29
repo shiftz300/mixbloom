@@ -2,6 +2,8 @@
 
 Control per-app volume and switch audio inputs and outputs from the macOS menu bar.
 
+[Download the latest release](https://github.com/shiftz300/mixbloom/releases/latest) for Apple silicon. Builds are ad-hoc signed and unnotarized.
+
 **No extra audio driver or virtual audio cable is required.** MixBloom uses Core Audio process taps.
 
 - Right-click an app to enable **Bypass**. Volume, mute, and bypass settings persist across restarts.
@@ -18,6 +20,8 @@ scripts/build.sh
 open dist/MixBloom.app
 swift run Checks
 ```
+
+Each push to `main` tags the next patch and publishes a ZIP and SHA-256 checksum. Push a `vX.Y.Z` tag to select a version explicitly.
 
 ## Credits
 

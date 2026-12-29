@@ -13,6 +13,10 @@ app="${BUILD_DESTINATION:-$PWD/dist}/MixBloom.app"
 mkdir -p "$app/Contents/"{MacOS,Resources}
 install -m 755 "$bin/MixBloom" "$app/Contents/MacOS/MixBloom"
 cp Resources/Info.plist "$app/Contents/"
+if [[ -n "${MIXBLOOM_VERSION:-}" ]]; then
+    plutil -replace CFBundleShortVersionString -string "$MIXBLOOM_VERSION" "$app/Contents/Info.plist"
+    plutil -replace CFBundleVersion -string "${MIXBLOOM_BUILD:?Missing build number}" "$app/Contents/Info.plist"
+fi
 if [[ ! -e .build/MixBloomLight.icns || ! -e .build/MixBloomDark.icns ||
       scripts/Icon.swift -nt .build/MixBloomDark.icns || Resources/Icon/Mark.png -nt .build/MixBloomDark.icns ]]; then
     swift scripts/Icon.swift

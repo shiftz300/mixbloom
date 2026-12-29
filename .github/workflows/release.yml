@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+
+# A branch and a manual tag can arrive together for the same commit.
+concurrency:
+  group: release-${{ github.sha }}
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+      - id: version
+        name: Resolve or create the release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ $pattern ]]
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          first=$(python3 -c 'import plistlib; print("v" + plistlib.load(open("Resources/Info.plist", "rb"))["CFBundleShortVersionString"])')
+          [[ "$first" =~ $pattern ]]
+          # Retry only if a simultaneous push took the same patch number.
+          for attempt in {1..5}; do
+            tag=$(git tag --points-at HEAD --sort=-version:refname | grep -Em1 "$pattern" || true)
+            if [[ -n "$tag" ]]; then
+              echo "tag=$tag" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            last=$(git tag --sort=-version:refname | grep -Em1 "$pattern" || true)
+            tag=$first
+            if [[ -n "$last" && "$(printf '%s\n' "$first" "$last" | sort -V | tail -1)" == "$last" ]]; then
+              tag="${last%.*}.$(( ${last##*.} + 1 ))"
+            fi
+            git tag -a "$tag" -m "MixBloom $tag"
+            if git push origin "refs/tags/$tag"; then
+              echo "tag=$tag" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git tag -d "$tag"
+            git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null
+            git fetch --tags origin
+          done
+          exit 1
+
+  # Tags pushed with GITHUB_TOKEN do not start a second workflow.
+  release:
+    needs: tag
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      TAG: ${{ needs.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/tags/${{ needs.tag.outputs.version }}
+          persist-credentials: false
+      - name: Build and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = arm64
+          swift --version
+          MIXBLOOM_VERSION="${TAG#v}" MIXBLOOM_BUILD="$((GITHUB_RUN_NUMBER + 3))" scripts/build.sh
+          swift run Checks --profiles
+          scripts/bluetooth.sh --check-transport
+      - name: Package and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="MixBloom-$TAG-macos-arm64.zip"
+          ditto -c -k --keepParent dist/MixBloom.app "$archive"
+          ditto -x -k "$archive" "$RUNNER_TEMP/verify"
+          app="$RUNNER_TEMP/verify/MixBloom.app"
+          codesign --verify --deep --strict "$app"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "${TAG#v}"
+          shasum -a 256 "$archive" > "$archive.sha256"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            exit 0
+          fi
+          gh release create "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" \
+            --verify-tag --title "MixBloom $TAG" --generate-notes \
+            --notes "Apple silicon · macOS 14.2 or later. Ad-hoc signed, without Apple notarization."
