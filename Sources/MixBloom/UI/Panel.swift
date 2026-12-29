@@ -43,6 +43,7 @@ private struct HoverButton: ButtonStyle {
                     RoundedRectangle(cornerRadius: fullRow ? 10 : 6)
                         .fill(Color.primary.opacity(configuration.isPressed ? 0.21 :
                             active ? 0.14 : 0))
+                        .padding(.horizontal, fullRow ? RowMetrics.highlightInset : 0)
                         .softChange(active)
                         .softChange(configuration.isPressed)
                 }
@@ -57,9 +58,10 @@ enum RowMetrics {
     static let gap: CGFloat = 5
     static let height: CGFloat = 32
     static let icon: CGFloat = 26
-    // Window → hover background → icon, each step is 7 pt.
     static let inset: CGFloat = 7
     static let margin = 2 * inset
+    // Inset the highlight only, preserving the full hit area and label alignment.
+    static let highlightInset: CGFloat = 3
     static let labelGap: CGFloat = 8
     static let headsetLabel: CGFloat = 166
     static let button: CGFloat = 30
@@ -192,6 +194,7 @@ private struct MenuRow: ViewModifier {
             .background {
                 RoundedRectangle(cornerRadius: 10)
                     .fill(Color.primary.opacity(hovered ? 0.14 : 0))
+                    .padding(.horizontal, RowMetrics.highlightInset)
                     .softChange(hovered)
             }
             .onContinuousHover { phase in
