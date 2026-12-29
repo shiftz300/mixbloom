@@ -8,7 +8,7 @@ let package = Package(
         .target(name: "GainRT", linkerSettings: [.linkedFramework("CoreAudio")]),
         .target(name: "BloomCore", dependencies: ["GainRT"]),
         .executableTarget(name: "MixBloom", dependencies: ["BloomCore"]),
-        .executableTarget(name: "Checks", dependencies: ["BloomCore", "GainRT"])
+        .executableTarget(name: "Checks", dependencies: ["BloomCore", "GainRT"], path: "Tests/Checks")
     ],
     cLanguageStandard: .c11
 )

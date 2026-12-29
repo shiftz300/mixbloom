@@ -30,8 +30,8 @@ public final class AudioCoordinator: @unchecked Sendable {
     private var processingEnabled = true
     private var watchdog: DispatchSourceTimer?
     private var stream: BluetoothStream?
+    private var clockDeadline: DispatchTime?
     private var queuedOutput: (SoundDevice, CodecProfile, Float, Bool)?
-    private var transferTimer: DispatchSourceTimer?
 
     public init(deliver: @escaping @MainActor @Sendable (Snapshot) -> Void) {
         self.deliver = deliver
@@ -68,9 +68,7 @@ public final class AudioCoordinator: @unchecked Sendable {
             self.rules[id] = rule
             self.failed[id] = nil
             if rule.bypass && self.stream?.appID == id { self.finishStream() }
-            let redirected = !rule.bypass && self.stream?.closing == false &&
-                ((self.stream?.appID == id && self.stream?.ready == true) ||
-                 (self.stream?.sending == true && self.stream?.includes(self.sessions[id]?.route) == true))
+            let redirected = !rule.bypass && self.stream?.accepts(id, self.sessions[id]?.route) == true
             if let session = self.sessions[id], redirected || rule.gain != nil {
                 session.update(rule.gain ?? 1)
             } else {
@@ -86,8 +84,8 @@ public final class AudioCoordinator: @unchecked Sendable {
             if let current = self.stream, current.output != nil, !device.isInput {
                 if current.target == device.uid {
                     switch control {
-                    case .volume(let gain): current.volume = min(1,max(0,gain))
-                    case .mute(let mute): current.muted = mute
+                    case .volume(let gain): current.setLevel(volume: min(1, max(0, gain)))
+                    case .mute(let mute): current.setLevel(muted: mute)
                     case .select: return
                     }
                     self.schedule()
@@ -129,7 +127,9 @@ public final class AudioCoordinator: @unchecked Sendable {
     }
 
     private func remove(_ id: String) {
-        sessions.removeValue(forKey: id)?.close()
+        guard let session = sessions.removeValue(forKey: id) else { return }
+        if session.redirected { stream?.detach(id) }
+        session.close()
         if sessions.isEmpty {
             watchdog?.cancel()
             watchdog = nil
@@ -182,6 +182,17 @@ public final class AudioCoordinator: @unchecked Sendable {
                 changed = true
             }
         }
+        if let current = stream, !current.closing {
+            for (id, session) in sessions where session.connected && !session.redirected &&
+                    rules[id]?.bypass != true && current.accepts(id, session.route) {
+                guard session.redirect(true), let reader = session.reader else {
+                    finishStream()
+                    schedule()
+                    return
+                }
+                current.attach(reader, for: id)
+            }
+        }
         if changed { schedule() }
         guard waiting, !connectionCheckPending else { return }
         connectionCheckPending = true
@@ -198,12 +209,23 @@ public final class AudioCoordinator: @unchecked Sendable {
         let inventory = Inventory()
         observe(inventory.watched)
         var report = message
-        if let current = stream, current.output != nil, !current.closing {
-            // Loss of the native Bluetooth endpoint is expected. Loss of
-            // the PCM source, or a clock change, must return local playback.
-            if current.sending && !inventory.outputs.contains(where: {
-                $0.selected && $0.uid == current.route.uid && $0.sampleRate == current.route.rate
-            }) {
+        if let current = stream, current.output != nil, !current.closing, current.ready {
+            let selected = inventory.outputs.first(where: \.selected)
+            if let clock = selected, clock.uid == current.route.uid,
+               let channel = clock.stream, clock.sampleRate > 0 {
+                clockDeadline = nil
+                current.follow(Route(device: clock.id, uid: clock.uid, stream: channel,
+                                     rate: clock.sampleRate, processes: []))
+            } else if selected == nil || selected?.uid == current.route.uid {
+                // HAL may briefly unpublish the clock during a format change.
+                if clockDeadline == nil { clockDeadline = .now() + .milliseconds(600) }
+                if let deadline = clockDeadline, DispatchTime.now() < deadline {
+                    schedule()
+                } else {
+                    report = "输出时钟不可用，已停止蓝牙发送"
+                    finishStream()
+                }
+            } else {
                 report = "输出已变化，已停止蓝牙发送"
                 finishStream()
             }
@@ -219,8 +241,7 @@ public final class AudioCoordinator: @unchecked Sendable {
             #if DEBUG
             if let fixtureOnly, fixtureOnly != app.id { continue }
             #endif
-            let redirected = stream?.closing == false && ((stream?.appID == app.id && stream?.ready == true) ||
-                (stream?.sending == true && stream?.includes(app.route) == true))
+            let redirected = stream?.accepts(app.id, app.route) == true
             plans[app.id] = Plan(rules[app.id] ?? Rule(), app.route, redirect: redirected)
         }
         for (id, session) in sessions where plans[id]?.route != session.route { remove(id) }
@@ -230,6 +251,10 @@ public final class AudioCoordinator: @unchecked Sendable {
             catch { failed[id] = (plan.route, String(describing: error)) }
         }
         connectPending()
+        if let current = stream, current.output == nil, current.ready, let failure = failed[current.appID] {
+            report = failure.1
+            finishStream()
+        }
         if !sessions.isEmpty && watchdog == nil {
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(40))
@@ -263,12 +288,13 @@ public final class AudioCoordinator: @unchecked Sendable {
             guard !self.stopped, self.processingEnabled else { return }
             if let current = self.stream {
                 guard current.output?.uid == device.uid, !current.closing else { return }
-                guard current.profile != profile else { return }
-                if current.profile.codec == profile.codec, current.profile.rate == profile.rate {
+                let status = current.status
+                guard status.profile != profile else { return }
+                if status.profile.codec == profile.codec {
                     current.changeBitrate(profile)
                     return
                 }
-                self.queuedOutput = (device, profile, current.volume, current.muted)
+                self.queuedOutput = (device, profile, status.volume, status.muted)
                 self.finishStream()
                 self.refresh()
             } else {
@@ -290,8 +316,7 @@ public final class AudioCoordinator: @unchecked Sendable {
         let route = Route(device: source.id, uid: source.uid, stream: clock, rate: source.rate, processes: [])
         do {
             try beginStream("", route, destination, selected, direct: true)
-            if let volume { stream?.volume = volume }
-            if let muted { stream?.muted = muted }
+            stream?.setLevel(volume: volume, muted: muted)
         } catch { refresh(String(describing: error)) }
     }
 
@@ -307,65 +332,30 @@ public final class AudioCoordinator: @unchecked Sendable {
                              direct: Bool = false) throws {
         let current = try BluetoothStream(appID: id, route: route, device: output, profile: profile, direct: direct)
         stream = current
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(40))
-        timer.setEventHandler { [weak self, weak current] in
-            guard let self, let current, self.stream === current else { return }
-            do {
-                let wasReady = current.ready
-                let wasSending = current.sending
-                let previous = current.profile
-                let oldBitrate = current.bitrate
-                try current.poll()
-                guard current.ready else { return }
-                if direct {
-                    if !wasReady {
-                        guard Inventory().outputs.contains(where: {
-                            $0.selected && $0.uid == route.uid && $0.sampleRate == route.rate
-                        }) else { throw AudioError("系统输出已变化") }
-                        self.transferTimer?.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
-                    }
-                    if current.adjustmentRejected {
-                        current.adjustmentRejected = false
-                        self.refresh("耳机不支持该码率")
-                    } else if current.sending != wasSending || current.profile != previous || current.bitrate != oldBitrate { self.refresh() }
-                    guard !current.closing else { return }
-                    try current.pumpOutput(self.sessions)
-                    return
+        current.start { [weak self, process = current.child] event in
+            self?.queue.async { [weak self] in
+                guard let self, let active = self.stream, active.child === process, !active.closing else { return }
+                switch event {
+                case .changed: self.refresh()
+                case .rejected: self.refresh("耳机不支持该码率")
+                case .failed(let reason):
+                    self.finishStream()
+                    self.refresh(reason)
                 }
-                if !wasReady {
-                    self.refresh()
-                    guard self.stream === current else { return }
-                }
-                guard let session = self.sessions[id] else { throw AudioError("应用已停止输出") }
-                guard session.connected else { return }
-                if !current.redirected {
-                    guard session.redirect(true) else { throw AudioError("无法建立应用音频通道") }
-                    current.redirected = true
-                    self.transferTimer?.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
-                }
-                try current.pump(session)
-                if current.sending != wasSending || current.bitrate != oldBitrate { self.refresh() }
-            } catch {
-                self.finishStream()
-                self.refresh(String(describing: error))
             }
         }
-        transferTimer = timer
-        timer.resume()
         refresh()
     }
 
     private func finishStream() {
+        clockDeadline = nil
         guard let current = stream else { return }
-        transferTimer?.cancel()
-        transferTimer = nil
         if current.closing {
             if stopped { stream = nil }
             return
         }
-        for session in sessions.values where session.redirected { _ = session.redirect(false) }
         current.close()
+        for session in sessions.values where session.redirected { _ = session.redirect(false) }
         guard !stopped, current.output != nil, current.child.isRunning else {
             stream = nil
             return
@@ -519,7 +509,61 @@ extension AudioCoordinator {
         print("PASS independent gain, mute and Bypass on second application")
     }
 
+    // Reproduce a synchronous audio permission prompt without changing TCC or
+    // connecting a headset. Separately pause the offline codec to fill its socket.
+    private func verifySenderDuringPrompt(_ codec: CodecProfile.Codec) throws {
+        try queue.sync {
+            let route = Route(device: 0, uid: "offline", stream: 0, rate: 96000, processes: [])
+            var profile = CodecProfile()
+            profile.codec = codec
+            profile.rate = 96000
+            let link = try BluetoothStream(appID: "", route: route, device: nil, profile: profile, direct: true)
+            link.start { _ in }
+            defer { link.close() }
+            let deadline = DispatchTime.now() + .seconds(3)
+            while !link.sending && DispatchTime.now() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+            guard let highest = profile.bitrates.last, link.sending, link.status.bitrate == highest else {
+                throw AudioError("Adaptive encoder did not start at the highest 96 kHz tier")
+            }
+            print("PASS \(codec.title) adaptive starts at \(link.status.bitrate ?? 0) kbps")
+            if codec == .v5 {
+                guard link.child.suspend() else { throw AudioError("Could not pause offline codec") }
+                Thread.sleep(forTimeInterval: 4.16)
+                let stalled = link.transferredBytes
+                guard link.child.resume() else { throw AudioError("Could not resume offline codec") }
+                Thread.sleep(forTimeInterval: 0.5)
+                let recovered = link.transferredBytes - stalled
+                guard (180000...400000).contains(recovered), link.child.isRunning else {
+                    throw AudioError("Stalled sender failed to resume at real time: \(recovered) bytes")
+                }
+                print("PASS same sender resumed after 4.16s backpressure without replaying the gap")
+            }
+            let before = link.transferredBytes
+            profile.bitrate = highest
+            link.changeBitrate(profile)
+            Thread.sleep(forTimeInterval: 2.25)
+            let frames = (link.transferredBytes - before) / 6
+            guard frames >= 2 * 96000, link.child.isRunning, link.status.bitrate == profile.bitrate else {
+                throw AudioError("Control stall interrupted sender: \(frames) frames")
+            }
+            print("PASS \(codec.title) 96 kHz kept sending and acknowledged \(profile.bitrate) kbps during 2.25s control stall")
+            for rate in [44100, 48000, 96000] {
+                profile.rate = rate
+                link.follow(Route(device: 0, uid: route.uid, stream: 0, rate: Double(rate), processes: []))
+                let end = DispatchTime.now() + .seconds(2)
+                while link.status.profile.rate != rate && DispatchTime.now() < end { Thread.sleep(forTimeInterval: 0.01) }
+                guard link.status.profile.rate == rate, link.child.isRunning, link.status.bitrate == profile.bitrate else {
+                    throw AudioError("Sender did not confirm new clock")
+                }
+            }
+            print("PASS offline \(codec.title) 96 → 44.1 → 48 → 96 kHz without restarting the sender")
+        }
+    }
+
     func verifyIsolation(_ route: Route, _ peer: URL, hardware: Bool) throws {
+        if !hardware {
+            for codec in CodecProfile.Codec.allCases { try verifySenderDuringPrompt(codec) }
+        }
         let sourceID = "com.shiftz300.MixBloom.SilentSource"
         let bypassID = "com.shiftz300.MixBloom.BypassPeer"
         var active = Rule()
@@ -614,7 +658,7 @@ extension AudioCoordinator {
                 Thread.sleep(forTimeInterval: 0.02)
             }
             guard queue.sync(execute: { stream?.sending == true }) else { throw AudioError("Missing encoder ACK") }
-            guard queue.sync(execute: { (stream?.bitrate ?? 0) > 0 }) else { throw AudioError("Missing encoder bitrate") }
+            guard queue.sync(execute: { (stream?.status.bitrate ?? 0) > 0 }) else { throw AudioError("Missing encoder bitrate") }
             if !hardware, codec == .ldac, let selected {
                 try verifyPendingBypass(peer, on: route, fixture: bypassID, source: sourceID, original: selected)
             }
@@ -622,7 +666,12 @@ extension AudioCoordinator {
             let duration = requested > 0 ? min(300, Double(requested)) : 1.2
             let start = DispatchTime.now().uptimeNanoseconds
             let bytes = queue.sync { stream?.transferredBytes ?? 0 }
-            Thread.sleep(forTimeInterval: duration)
+            if !hardware && codec == .v5 && requested == 0 {
+                // Exercise the same stall with a live IOProc and a finite FIFO.
+                queue.sync { Thread.sleep(forTimeInterval: duration) }
+            } else {
+                Thread.sleep(forTimeInterval: duration)
+            }
             let total = queue.sync { stream?.transferredBytes ?? 0 }
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
             let frames = Double(total) / 6 - Double(bytes) / 6

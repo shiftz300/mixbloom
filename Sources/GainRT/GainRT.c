@@ -5,11 +5,11 @@
 #include <math.h>
 
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2, "Lock-free atomics required");
-// Single producer (IOProc), single consumer (audio control queue). Indices
+// Single producer (IOProc), single consumer (Bluetooth sender). Indices
 // wrap modulo 2^32. The power-of-two capacity also divides that modulus.
 enum { fifoFrames = 16384 };
 typedef struct {
-    _Atomic(unsigned) read, write;
+    _Atomic(unsigned) read, write, chunk;
     _Atomic(bool) overflow;
     float samples[fifoFrames][2];
 } PCMQueue;
@@ -21,7 +21,7 @@ struct MBGain {
     _Atomic(bool) invalid;
     _Atomic(unsigned) callbacks;
     float previous, current, step;
-    unsigned ramp, remaining;
+    unsigned ramp, remaining, jitterFrames;
     UInt32 tapOffset;
 #ifdef DEBUG
     _Atomic(bool) marker, mutedMarker;
@@ -40,6 +40,7 @@ MBGain *MBGainCreate(float volume, double rate) {
     if (s) {
         s->target = s->previous = s->current = clamp(volume);
         s->ramp = (unsigned)fmax(1, rate * 0.005);
+        s->jitterFrames = (unsigned)(rate * 0.040);
     }
     return s;
 }
@@ -64,6 +65,14 @@ bool MBGainRedirect(MBGain *s, bool enabled) {
     return true;
 }
 
+void MBGainDiscard(MBGain *s) {
+    PCMQueue *q = s->fifo;
+    if (q) {
+        atomic_store(&q->overflow, false);
+        atomic_store(&q->read, atomic_load(&q->write));
+    }
+}
+
 bool MBGainOverflowed(MBGain *s) { return s->fifo && atomic_load(&s->fifo->overflow); }
 
 void MBPackPCM24(const float *mix, uint8_t *dst, unsigned frames, float gain) {
@@ -75,13 +84,25 @@ void MBPackPCM24(const float *mix, uint8_t *dst, unsigned frames, float gain) {
     }
 }
 
-// Accumulate on the control queue, after each application's gain ramp.
+// Accumulate on the Bluetooth sender queue, after each application's gain ramp.
 // Only the final sum is converted to the encoder's interleaved PCM format.
 static unsigned consume(MBGain *s, uint8_t *dst, float *mix, unsigned maxFrames) {
     PCMQueue *q = s->fifo;
     if (!q || (!dst && !mix) || !atomic_load(&s->redirect)) return 0;
+    // Only the consumer advances read. If the producer ran out of space,
+    // the entire unread region predates the gap. Resume at the live edge.
+    if (atomic_load_explicit(&q->overflow, memory_order_acquire)) {
+        MBGainDiscard(s);
+        return 0;
+    }
     unsigned r = atomic_load_explicit(&q->read, memory_order_relaxed);
     unsigned available = atomic_load_explicit(&q->write, memory_order_acquire) - r;
+    // A single large Core Audio callback is not a backlog.
+    unsigned chunk = atomic_load_explicit(&q->chunk, memory_order_relaxed);
+    if (available > chunk + s->jitterFrames) {
+        r += available - chunk;
+        available = chunk;
+    }
     unsigned n = available < maxFrames ? available : maxFrames;
     for (unsigned i=0; i<n; ++i) {
         const float *frame = q->samples[(r+i) % fifoFrames];
@@ -151,9 +172,15 @@ bool MBGainRender(MBGain *s, const AudioBufferList *in, AudioBufferList *out) {
         w = atomic_load_explicit(&q->write, memory_order_relaxed);
         unsigned used = w - atomic_load_explicit(&q->read, memory_order_acquire);
         if (used > fifoFrames || n > fifoFrames - used) {
-            atomic_store(&q->overflow, true);
-            atomic_store(&s->redirect, false);
-            q = NULL;
+            // Keep routing muted locally until the coordinator explicitly
+            // detaches the sender. Never spill a blocked stream to speakers.
+            atomic_store_explicit(&q->overflow, true, memory_order_release);
+            for (unsigned i=0; i<out->mNumberBuffers; ++i) {
+                AudioBuffer *b = &out->mBuffers[i];
+                memset(b->mData, 0, b->mDataByteSize);
+            }
+            atomic_fetch_add_explicit(&s->callbacks, 1, memory_order_relaxed);
+            return true;
         }
     }
     for (unsigned i = 0; i < n; i++) {
@@ -170,7 +197,10 @@ bool MBGainRender(MBGain *s, const AudioBufferList *in, AudioBufferList *out) {
             or[i*os] = right;
         }
     }
-    if (q) atomic_store_explicit(&q->write, w+n, memory_order_release);
+    if (q) {
+        atomic_store_explicit(&q->chunk, n, memory_order_relaxed);
+        atomic_store_explicit(&q->write, w+n, memory_order_release);
+    }
 #ifdef DEBUG
     if (fabsf(il[0]) == 0x1p-18f && ir[0] == -il[0] * 0.5f) {
         if (target == 0.4f && ol[0] == il[0]*target && or[0] == ir[0]*target) atomic_store(&s->marker, true);

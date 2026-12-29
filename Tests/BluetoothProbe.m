@@ -1,7 +1,5 @@
 // Exercise the actual probe without pairing, scanning or changing system audio.
-#define main probeMain
-#import "../Experiments/Bluetooth/Probe.m"
-#undef main
+#import "../Sources/CodecProbe/Probe.m"
 #include <assert.h>
 
 typedef NS_ENUM(unsigned, Mode) { Accept, InUse, Incompatible, Reject, SmallMTU, LinkFailure, MediaFailure, ReusedChannel, RejectOpen, RejectStart, NoReply, GoldenAges, GoldenLDAC };
@@ -167,12 +165,18 @@ static void test(Mode mode, Codec codec, int expected) {
     }
     if (mode == GoldenLDAC && codec == LDAC) {
         assert(device.control.finished && !device.control.aborted);
-        assert(device.media.timestamp == 43776 && device.media.packets == 228);
+        if (tier == kLdacQualityABR) {
+            // Two HQ frames exceed the 672-byte MTU. Each packet carries one.
+            assert(device.media.timestamp == 44032 && device.media.packets == 344);
+        } else {
+            assert(device.media.timestamp == 43776 && device.media.packets == 228);
+        }
     }
     if (mode == Accept) {
         assert(device.media.codec == codec);
         assert(device.control.finished && !device.control.aborted && device.media.packets > 0);
-        assert(device.media.timestamp == 48000);
+        // HQ emits pairs of 128-sample frames. The final odd frame is held.
+        assert(device.media.timestamp == (codec == LDAC ? 47872 : 48000));
     }
 }
 
@@ -198,6 +202,54 @@ static void test(Mode mode, Codec codec, int expected) {
     [self.receiver l2capChannelWriteComplete:(id)self refcon:(void *)self.tickets[i].unsignedLongLongValue status:error];
 }
 @end
+
+// Reproduce an API call which needs the media run loop to make progress
+// before it returns. A callback can arrive before the call unwinds.
+@interface BlockingChannel : NSObject
+@property(weak) Signaling *receiver;
+@property unsigned attempts;
+@property BOOL withheld;
+@property(strong) dispatch_semaphore_t gate;
+@end
+@implementation BlockingChannel
+- (IOReturn)writeAsync:(void *)data length:(UInt16)length refcon:(void *)token {
+    ++_attempts;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.receiver l2capChannelWriteComplete:(id)self refcon:token status:noErr];
+        assert(self.receiver.writer.frames == 240 && !self.receiver.writer.completed);
+        if (!self.withheld) dispatch_semaphore_signal(self.gate);
+    });
+    if (dispatch_semaphore_wait(_gate, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) return kIOReturnTimeout;
+    assert(length == 16 && ((uint8_t *)data)[0] == 42);
+    return noErr;
+}
+@end
+
+static void checkBlockedCall(BOOL withhold) {
+    Signaling *session = [Signaling new];
+    BlockingChannel *c = [BlockingChannel new];
+    c.gate = dispatch_semaphore_create(0);
+    c.receiver = session;
+    c.withheld = withhold;
+    session.media = (id)c;
+    MediaWrites *w = session.writer = [MediaWrites new];
+    w.channel = (id)c;
+    uint8_t data[16] = {42};
+    streaming = YES;
+    double start = NSProcessInfo.processInfo.systemUptime;
+    BOOL accepted = [w submit:data length:sizeof data frames:240];
+    BOOL success = accepted && [w drain];
+    assert(success == !withhold && w.completed == !withhold && w.peak == 1);
+    if (withhold) {
+        assert(w.error == kIOReturnTimeout && NSProcessInfo.processInfo.systemUptime - start < 0.9);
+        assert(![w submit:data length:sizeof data frames:240]);
+        dispatch_semaphore_signal(c.gate);
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        assert(!w.completed && w.error == kIOReturnTimeout);
+    }
+    assert(c.attempts == 1);
+    streaming = NO;
+}
 
 static void checkAsync(void) {
     disconnected = NO;
@@ -238,7 +290,25 @@ static void checkAsync(void) {
     w = reset();
     c.onceBusy = c.inlineCompletion = YES;
     assert([w submit:data length:sizeof data frames:50]);
-    assert(c.attempts == 2 && w.completed == 1 && [w drain]);
+    assert(c.attempts == 2 && w.retries == 1 && w.completed == 1 && [w drain]);
+    w = reset();
+    assert([w submit:data length:sizeof data frames:50]);
+    [session l2capChannelQueueSpaceAvailable:(id)[NSObject new]];
+    assert(w.spaceEvents == 0);
+    [session l2capChannelQueueSpaceAvailable:(id)c];
+    assert(w.spaceEvents == 1 && w.frames == 50 && !w.completed);
+    [c finish:0 error:0];
+    assert([w drain] && w.completed == 1);
+    puts("PASS queue-space hints never release media buffers or acknowledge writes");
+    assert([w submit:data length:sizeof data frames:50]);
+    [c finish:1 error:0];
+    dispatch_async(dispatch_get_main_queue(), ^{ [session l2capChannelQueueSpaceAvailable:(id)c]; });
+    assert([w prepareNextBatchUntil:NSProcessInfo.processInfo.systemUptime+0.1] && w.spaceEvents == 2);
+    assert([w submit:data length:sizeof data frames:50]);
+    [c finish:2 error:0];
+    assert([w prepareNextBatchUntil:NSProcessInfo.processInfo.systemUptime+0.002]);
+    assert(w.completed == 3 && c.attempts == 3);
+    puts("PASS pre-encode gate handles both present and missing queue notifications");
     w = reset();
     c.immediate = kIOReturnNotOpen;
     assert(![w submit:data length:sizeof data frames:50] && !w.frames && w.error == kIOReturnNotOpen);
@@ -251,6 +321,17 @@ static void checkAsync(void) {
     assert(![w drain] && w.error == kIOReturnTimeout && c.attempts == 1);
     [c finish:0 error:0];
     assert(![w drain] && !w.completed);
+    w = reset();
+    streaming = YES;
+    assert([w submit:data length:sizeof data frames:50]);
+    [c finish:0 error:0];
+    assert([w submit:data length:sizeof data frames:50]);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4160*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        [c finish:1 error:0];
+    });
+    assert([w drain] && w.completed == 2 && c.attempts == 2);
+    streaming = NO;
+    puts("PASS 4.16s delayed completion on confirmed link without duplicate submission");
     w = reset();
     assert([w submit:data length:sizeof data frames:50]);
     [session l2capChannelClosed:(id)c];
@@ -278,32 +359,172 @@ static void checkStreamAcknowledgments(BOOL timeout) {
     disconnected = NO;
     assert(parseProfile(LHDC,48000,400));
     for (int i=0; i<(timeout ? 1 : 2); ++i) {
-        uint16_t input[2 + 480*3] = {480, i ? 320 : UINT16_MAX};
-        assert(write(pair[1], input, sizeof input) == sizeof input);
+        // At 48 kHz / MTU 679, 400 fits two frames and 320 fits three.
+        unsigned frames = i ? 720 : 480;
+        struct { PCMHeader header; uint8_t pcm[720*6]; } input = {
+            .header = {frames, i ? 320 : UINT16_MAX, uptimeMS()}
+        };
+        size_t size = sizeof(PCMHeader) + frames*6;
+        assert(write(pair[1], &input, size) == (ssize_t)size);
     }
     shutdown(pair[1],SHUT_WR);
-    BOOL success = packets(LHDC, (id)channel, session.writer);
+    session.writer.channel = (id)channel;
+    BOOL success = packets(LHDC, session.writer);
     assert(success == !timeout);
+    assert(session.writer.peak == 1);
     uint8_t response[10];
     ssize_t n = recv(pair[1],response,sizeof response,MSG_DONTWAIT);
     const uint8_t failed[] = {'R',0,0,'T',0,0};
     const uint8_t ok[] = {'R',0,0,'S',1,144,'Q',1,64}; // 400 -> 320 kbps
     if (timeout) assert(n == sizeof failed && !memcmp(response,failed,n) && mediaError == ProbeWriteTimeout);
-    else assert(n == sizeof ok && !memcmp(response,ok,n) && session.writer.completed == 2);
+    else assert(n == sizeof ok && !memcmp(response,ok,n) && session.writer.completed == 2 && channel.timestamp == 1200);
     assert(dup2(original,STDIN_FILENO) == STDIN_FILENO);
     close(original);
     close(pair[1]);
     framed = streaming = NO;
 }
 
+// A small tail left in the socket can be seconds old even below the
+// byte-count threshold. Include a partly consumed chunk and a quality change.
+static void checkBlockedMediaTail(void) {
+    int pair[2], original = dup(STDIN_FILENO);
+    assert(original >= 0 && socketpair(AF_UNIX,SOCK_STREAM,0,pair) == 0);
+    assert(dup2(pair[0],STDIN_FILENO) == STDIN_FILENO);
+    close(pair[0]);
+    framed = streaming = YES;
+    disconnected = NO;
+    PCMHeader header = {480,UINT16_MAX,uptimeMS()};
+    uint8_t old[480*6], fresh[480*6], readback[480*6];
+    memset(old,0x19,sizeof old);
+    memset(fresh,0x47,sizeof fresh);
+    assert(write(pair[1],&header,sizeof header) == sizeof header);
+    assert(write(pair[1],old,sizeof old) == sizeof old);
+    assert(readPCM(readback,sizeof readback/2) == 1);
+    header.quality = 500;
+    assert(write(pair[1],&header,sizeof header) == sizeof header);
+    assert(write(pair[1],old,sizeof old) == sizeof old);
+    assert(queuedPCM() < 48000/50);
+    usleep(5006000);
+    header.quality = UINT16_MAX;
+    header.stamp = uptimeMS();
+    assert(write(pair[1],&header,sizeof header) == sizeof header);
+    assert(write(pair[1],fresh,sizeof fresh) == sizeof fresh);
+    shutdown(pair[1],SHUT_WR);
+    assert(readPCM(readback,sizeof readback) == 1);
+    assert(!memcmp(readback,fresh,sizeof fresh) && nextQuality == 500 && trimmed == 720);
+    nextQuality = -1;
+    assert(dup2(original,STDIN_FILENO) == STDIN_FILENO);
+    close(original);
+    close(pair[1]);
+    framed = streaming = NO;
+    puts("PASS 5.006s stall skips partial and queued stale PCM, preserves bitrate command");
+}
+
+static void checkSocketSignaling(void) {
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+    assert(configureMediaFD(pair[0],679));
+    Signaling *s = [Signaling new];
+    s.signalSocket = [MediaSession new];
+    s.signalSocket.fd = pair[0];
+    int peer = pair[1];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        uint8_t command[4];
+        assert(recv(peer,command,sizeof command,MSG_DONTWAIT) == 2);
+        assert(command[0] == 0x10 && command[1] == Discover);
+        uint8_t reply[] = {0x12,Discover,12,8};
+        assert(send(peer,reply,sizeof reply,0) == sizeof reply);
+    });
+    NSData *reply = [s request:Discover bytes:NULL length:0];
+    assert(reply.length == 2 && !memcmp(reply.bytes,(uint8_t[]){12,8},2));
+    close(peer);
+    assert(![s request:Discover bytes:NULL length:0] && s.requestError == ProbeLink);
+    [s.signalSocket invalidate];
+    puts("PASS Classic signaling transactions and closed peer");
+}
+
+static void checkSocketWrites(void) {
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+    assert(configureMediaFD(pair[0],672));
+    assert(fcntl(pair[0],F_GETFL) & O_NONBLOCK);
+    MediaSession *s = [MediaSession new];
+    s.fd = pair[0];
+    s.mtu = 672;
+    MediaWrites *writer = [MediaWrites new];
+    writer.socket = s;
+    uint8_t data[673] = {0}, received[673];
+    assert(![writer submit:data length:673 frames:240]);
+    struct pollfd p = {pair[0],POLLOUT,0};
+    for (unsigned i=1; i<=672; ++i) {
+        memset(data,(int)i,i);
+        assert([writer submit:data length:i frames:240]);
+        assert(!poll(&p,1,0) && writer.frames == 240 && writer.completed == i-1);
+        assert(recv(pair[1],received,sizeof received,MSG_DONTWAIT)==i && !memcmp(data,received,i));
+        assert([writer drain] && writer.completed == i);
+    }
+    assert([writer submit:data length:26 frames:240]);
+    int peer = pair[1];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        char packet[672];
+        assert(recv(peer,packet,sizeof packet,MSG_DONTWAIT)==26);
+    });
+    assert([writer submit:data length:610 frames:240] && writer.longestWait >= 0.05);
+    assert(recv(pair[1],received,sizeof received,MSG_DONTWAIT)==610 && [writer drain]);
+    assert(writer.peak == 1 && writer.completed == 674);
+    close(pair[1]);
+    assert(![writer submit:data length:610 frames:240] && writer.error && writer.completed == 674);
+    [s invalidate];
+    assert(s.fd == -1);
+    puts("PASS one SDU per read at 1..672 bytes, stalled peer, MTU and disconnect");
+}
+
 int main(void) {
     @autoreleasepool {
+        checkSocketSignaling();
+        checkSocketWrites();
+        checkBlockedCall(NO);
+        checkBlockedCall(YES);
+        puts("PASS blocked write call, early completion, timeout and late return without replay");
+        checkBlockedMediaTail();
         checkAsync();
         checkStreamAcknowledgments(NO);
         checkStreamAcknowledgments(YES);
         puts("PASS first packet and bitrate ACK wait for writes, no success ACK on timeout");
         LinkTrend trend = {0};
-        assert(parseProfile(LHDC, 96000, 0) && adaptiveV5 && kbps == 400);
+        assert(parseProfile(LHDC, 96000, 0) && adaptiveV5 && kbps == 1000);
+        assert(bestV5(96000,0,658) == 1000);
+        assert(bestV5(44100,0,658) == 900);
+        assert(bestV5(96000,0x10,658) == 400);
+        assert(bestV5(96000,0x20,658) == 500);
+        assert(bestV5(96000,0x30,658) == 900);
+        puts("PASS V5 starts at the highest tier allowed by rate, MTU and headset");
+        double normal = nextMediaTime(1,1,480,96000,NO);
+        double catchUp = nextMediaTime(1,1,480,96000,YES);
+        assert(normal > catchUp && catchUp > 1.004);
+        double jitter = nextMediaTime(1,1.009,480,96000,YES);
+        assert(jitter <= 1.009 && nextMediaTime(jitter,1.009,480,96000,YES) > 1.012);
+        double late = nextMediaTime(1,2,480,96000,YES);
+        assert(late > 2.003 && late < 2.005);
+        assert(nextMediaTime(late,late,480,96000,NO) > late+0.004);
+        puts("PASS bounded pacing after a blocked write and controlled recovery");
+        assert(pairedV5(44100,0,658) == 480);
+        assert(pairedV5(96000,0,658) == 500 && pairedV5(96000,0,660) == 525);
+        assert(pairedV5(96000,0x10,658) == 400);
+        assert(pairedV5(44100,0xc0,300) == 0);
+        LinkTrend stalled = {0};
+        assert(v5LiveTarget(&stalled,1000,0,1,0,658) == 1000);
+        assert(v5LiveTarget(&stalled,1000,80,1.125,3840,658) == 500);
+        LinkTrend capacity = {0};
+        assert(v5LiveTarget(&capacity,1000,0,1,0,658) == 1000);
+        assert(v5LiveTarget(&capacity,1000,35,1.25,11520,658) == 500);
+        assert(v5Target(&capacity,500,140,2,0,658) == 500);
+        assert(v5Target(&capacity,500,115,2.2,0,658) == 500);
+        LinkTrend stable = {.probeAfter = 10};
+        assert(v5Target(&stable,500,0,1,0,658) == 500);
+        assert(v5Target(&stable,500,0,5,0,658) == 500);
+        assert(v5Target(&stable,500,0,10,0,658) == 525);
+        puts("PASS throughput cap, shrinking backlog, recovery delay and intermediate tiers");
         assert(v5Target(&trend,400,70,1.0,0,658) == 400);
         assert(v5Target(&trend,400,0,1.05,0,658) == 400);
         assert(v5Target(&trend,400,55,2.0,0,658) == 400);
@@ -316,8 +537,6 @@ int main(void) {
         assert(v5Target(&trend,400,0,20.0,0x10,658) == 400);
         assert(v5Target(&trend,400,70,20.1,0xc0,658) == 400);
         assert(v5Target(&trend,400,70,20.3,0xc0,658) == 400);
-        assert(staleBlocks(28800,96000,480) == 0);
-        assert(staleBlocks(33600,96000,480) == 50);
         assert(parseProfile(LHDC, 48000, 400) && !adaptiveV5);
         puts("PASS V5 adaptive rate, burst rejection, recovery, device limits and bounded PCM backlog");
         FakeDevice *a = [FakeDevice new], *b = [FakeDevice new];
@@ -362,11 +581,45 @@ int main(void) {
         puts("PASS busy, unsupported, rejected, MTU and link failures");
         test(Accept, LDAC, ProbeSuccess);
         test(Accept, LHDC, ProbeSuccess);
+        assert(parseProfile(LHDC, 44100, 480));
+        test(GoldenAges, LHDC, ProbeSuccess);
+        assert(parseProfile(LHDC, 44100, 900));
+        LinkTrend drop = {0};
+        assert(v5LiveTarget(&drop,900,0,1,0,658) == 900);
+        assert(v5LiveTarget(&drop,900,60,1.15,3000,658) == 480);
+        LinkTrend narrow = {0}, full = {0}, idle = {0};
+        for (unsigned i=0; i<=15; ++i) {
+            double t = 1 + i * 0.01;
+            assert(v5LiveTarget(&full,900,15,t,441*i,665) == 900);
+            assert(v5LiveTarget(&idle,900,0,t,240*i,665) == 900);
+            unsigned target = v5LiveTarget(&narrow,900,15,t,240*i,665);
+            if (i < 14) assert(target == 900);
+            if (i == 15) assert(target == 480);
+        }
+        puts("PASS 900 kbps retained on healthy links, paired frames for shallow blocked queues");
+        LinkTrend hold = {.singleFrameAfter = 35};
+        assert(v5LiveTarget(&hold,480,0,2,0,658) == 480);
+        for (unsigned tick=1;tick<330;++tick) {
+            assert(v5LiveTarget(&hold,480,0,2+tick/10.0,4410*tick,658) == 480);
+        }
+        assert(v5LiveTarget(&hold,480,0,35,1455300,658) == 500);
+        LinkTrend pause = {0};
+        assert(v5LiveTarget(&pause,480,1,1,0,658) == 480);
+        assert(v5LiveTarget(&pause,480,2,1.1,4410,658) == 480);
+        assert(v5LiveTarget(&pause,480,31,4.159,4890,658) == 480);
+        assert(v5LiveTarget(&pause,480,3,4.259,9300,658) == 480);
+        assert(v5LiveTarget(&pause,480,35,4.45,10000,658) == 480);
+        assert(v5LiveTarget(&pause,480,35,4.60,11500,658) == 480);
+        assert(v5LiveTarget(&pause,480,35,4.71,12000,658) == 400);
+        puts("PASS 3.059s radio pause leaves 480 intact, persistent pressure steps down once");
+        puts("PASS 44.1 kHz on 672-byte MTU: try paired frames before dropping to lower tiers");
         assert(parseProfile(LHDC, 44100, 400));
         test(GoldenAges, LDAC, ProbeFormat);
         test(GoldenAges, LHDC, ProbeSuccess);
         assert(parseProfile(LDAC, 44100, 0));
         test(GoldenLDAC, LHDC, ProbeFormat);
+        test(GoldenLDAC, LDAC, ProbeSuccess);
+        assert(parseProfile(LDAC,44100,606));
         test(GoldenLDAC, LDAC, ProbeSuccess);
         puts("PASS Golden Ages 2 capabilities and 672-byte MTU");
         puts("PASS fragmented AVDTP, packet sizes, sequence, timestamps and teardown");

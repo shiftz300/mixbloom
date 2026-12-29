@@ -64,7 +64,7 @@ final class TapSession {
     }
 
     // HAL publishes the aggregate streams asynchronously. Never wait on the
-    // control queue: it also handles Bypass, teardown and the Bluetooth pump.
+    // control queue: it also handles Bypass and teardown.
     func connectIfReady() throws -> Bool {
         if connected { return true }
         guard aggregate != 0, tap != 0 else { throw AudioError("调音会话已结束") }
@@ -102,15 +102,9 @@ final class TapSession {
         return true
     }
 
-    func mix(into buffer: inout [Float], frames: UInt32) throws {
-        guard let state, !MBGainOverflowed(state) else { throw AudioError("蓝牙传输积压") }
-        _ = MBGainMix(state, &buffer, frames)
-    }
-
-    func readPCM(_ bytes: inout [UInt8]) throws -> Int {
-        guard let state, !MBGainOverflowed(state) else { throw AudioError("蓝牙传输积压") }
-        let capacity = UInt32(bytes.count / 6)
-        return Int(MBGainReadPCM24(state, &bytes, capacity)) * 6
+    var reader: PCMReader? {
+        guard redirected, let state else { return nil }
+        return PCMReader(state: state)
     }
 
     func update(_ gain: Float) {
@@ -142,4 +136,20 @@ final class TapSession {
     }
 
     deinit { close() }
+}
+
+// Borrowed only between BluetoothStream.attach and detach (or close).
+struct PCMReader {
+    fileprivate let state: OpaquePointer
+
+    func discard() { MBGainDiscard(state) }
+
+    func mix(into buffer: inout [Float], frames: UInt32) {
+        _ = MBGainMix(state, &buffer, frames)
+    }
+
+    func readPCM(_ bytes: inout [UInt8]) -> Int {
+        let capacity = UInt32(bytes.count / 6)
+        return Int(MBGainReadPCM24(state, &bytes, capacity)) * 6
+    }
 }

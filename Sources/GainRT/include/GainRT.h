@@ -5,8 +5,10 @@
 typedef struct MBGain MBGain;
 MBGain *MBGainCreate(float volume, double rate);
 void MBGainSet(MBGain *state, float volume);
-// Call on the control queue only. The callback never waits for the reader.
+// Change redirection on the control queue, with the reader detached.
 bool MBGainRedirect(MBGain *state, bool enabled);
+// Single consumer on the sender queue.
+void MBGainDiscard(MBGain *state);
 unsigned MBGainReadPCM24(MBGain *state, uint8_t *destination, unsigned maxFrames);
 bool MBGainOverflowed(MBGain *state);
 unsigned MBGainMix(MBGain *s, float *mix, unsigned maxFrames);

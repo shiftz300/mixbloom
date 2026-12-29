@@ -11,7 +11,7 @@ public struct CodecProfile: Codable, Equatable, Sendable {
 
     public var codec: Codec = .v5
     private var v5Rate = 48000
-    private var v5Quality = 400
+    private var v5Quality = 0
     private var ldacRate = 48000
     private var ldacTier = 0
 
@@ -32,7 +32,7 @@ public struct CodecProfile: Codable, Equatable, Sendable {
             return rate.isMultiple(of: 44100) ? [0, 303, 606, 909] : [0, 330, 660, 990]
         }
         // A 44.1 kHz frame at 1000 kbps exceeds the conservative 679-byte MTU.
-        return [0, 320, 400, 500, 525, 550, 600, 700, 750, 800, 825, 850, 900] + (rate == 44100 ? [] : [1000])
+        return [0, 320, 400, 480, 500, 525, 550, 600, 700, 750, 800, 825, 850, 900] + (rate == 44100 ? [] : [1000])
     }
 
     public var bitrate: Int {

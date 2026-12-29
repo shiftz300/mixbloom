@@ -1,9 +1,7 @@
 // The menu and the silent diagnostic share the same AVDTP state machine.
 // stdin is the app's duplex PCM socket. A second, private socket pairs
 // the signaling client with the media client before the link comes up.
-#define main probeMain
 #import "Probe.m"
-#undef main
 #include <fcntl.h>
 #import <CoreAudio/CoreAudio.h>
 
@@ -86,29 +84,69 @@ static int nextCode(int fd, double timeout) {
     return -1;
 }
 
-static int runMedia(IOBluetoothDevice *device, Codec codec) {
+// Drain all old writes before negotiating. The same media client and
+// L2CAP channel survive a successful SUSPEND / RECONFIGURE / START.
+static int encodeStream(Codec codec, MediaWrites *writer) {
+    for (;;) {
+        if (!packets(codec,writer)) return mediaError;
+        if (!rateCommand[0]) return ProbeSuccess;
+        if (!parseProfile(codec,rateCommand[0]*100,rateCommand[1])) return ProbeArguments;
+        if (writer) {
+            uint8_t request[5] = {'H'};
+            memcpy(request+1,rateCommand,sizeof rateCommand);
+            if (write(STDOUT_FILENO,request,sizeof request) != sizeof request ||
+                nextCode(STDOUT_FILENO,6) != 'S') return ProbeRejected;
+        }
+    }
+}
+
+static int runMedia(IOBluetoothDevice *device, Codec codec, BOOL useSocket) {
     Signaling *session = [Signaling new];
     session.openTimeout = 2;
-    IOBluetoothL2CAPChannel *channel = nil;
-    [device openConnection];
-    IOReturn status = [session openChannel:&channel device:device];
-    fprintf(stderr,"Media status=0x%08x MTU=%u\n", (unsigned)status,channel.outgoingMTU);
-    if (status || !channel) return ProbeMedia;
-    session.media = channel;
     session.writer = [MediaWrites new];
+    IOBluetoothL2CAPChannel *channel __attribute__((objc_precise_lifetime)) = nil;
+    MediaSession *socket = [MediaSession new];
+    if (useSocket && [socket lookup:device] && !cancelled()) {
+        if ([socket open]) {
+            session.writer.socket = socket;
+            fprintf(stderr,"Classic media MTU=%u\n",socket.mtu);
+        } else if (!socket.rejected) {
+            // An ambiguous open can still complete. Abort this negotiation
+            // before opening another media channel on the same PSM.
+            [socket invalidate];
+            return ProbeMedia;
+        }
+    }
+    if (!session.writer.socket) {
+        [socket invalidate];
+        if (cancelled()) return ProbeLink;
+        [device openConnection];
+        IOReturn status = [session openChannel:&channel device:device];
+        fprintf(stderr,"IOBluetooth media status=0x%08x MTU=%u\n",(unsigned)status,channel.outgoingMTU);
+        if (status || !channel) return ProbeMedia;
+        session.media = channel;
+        session.writer.channel = channel;
+    }
     int result = ProbeLink;
     if (write(STDOUT_FILENO,"R",1)==1 && nextCode(STDOUT_FILENO,4)=='S') {
-        result = packets(codec,channel,session.writer) ? ProbeSuccess : mediaError;
+        // A streaming helper has no windows. Keep its packet timers responsive
+        // without preventing sleep or changing the system's audio policy.
+        id activity = [NSProcessInfo.processInfo beginActivityWithOptions:
+            NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+            reason:@"Bluetooth audio playback"];
+        result = encodeStream(codec,session.writer);
+        [NSProcessInfo.processInfo endActivity:activity];
         char code = result ? (char)result : 'D';
         if (write(STDOUT_FILENO,&code,1)==1) nextCode(STDOUT_FILENO,3);
     }
-    [channel closeChannel];
+    [socket invalidate];
+    [session.writer closeMedia];
     return result;
 }
 
 static NSTask *child;
 static int control = -1;
-static BOOL prepare(IOBluetoothDevice *device, Codec codec, unsigned quality) {
+static BOOL prepare(IOBluetoothDevice *device, Codec codec, unsigned quality, BOOL useSocket) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return NO;
     control = pair[0];
@@ -117,7 +155,8 @@ static BOOL prepare(IOBluetoothDevice *device, Codec codec, unsigned quality) {
     child = [NSTask new];
     child.executableURL = NSBundle.mainBundle.executableURL;
     child.arguments = @[@"--media-wait", codec == LHDC ? @"v5" : @"ldac",
-                        @(rate).stringValue, @(quality).stringValue, streaming ? @"live" : @"silent"];
+                        @(rate).stringValue, @(quality).stringValue, streaming ? @"live" : @"silent",
+                        useSocket ? @"classic" : @"public"];
     child.environment = @{@"MIXBLOOM_OUTPUT_UID":device.addressString};
     child.standardInput = NSFileHandle.fileHandleWithStandardInput;
     child.standardOutput = other;
@@ -134,7 +173,30 @@ static void endMedia(void) {
     child = nil;
 }
 
-static int splitSend(Signaling *session, uint8_t seid, NSData *config) {
+static int awaitMedia(Signaling *session, uint8_t seid, NSData *caps, Codec codec) {
+    for (;;) {
+        int code = nextCode(control,streaming ? DBL_MAX : 4);
+        if (code != 'H') return code == 'D' ? ProbeSuccess : code > 0 ? code : ProbeLink;
+        uint16_t command[2];
+        for (unsigned i=0; i<sizeof command; ++i) {
+            int byte = nextCode(control,1);
+            if (byte < 0) return ProbeLink;
+            ((uint8_t *)command)[i] = byte;
+        }
+        if (!parseProfile(codec,command[0]*100,command[1])) return ProbeArguments;
+        NSData *config = configuration(caps,codec);
+        if (!config) return ProbeFormat;
+        uint8_t body[32] = {seid,7,(uint8_t)config.length};
+        memcpy(body+3,config.bytes,config.length);
+        if (![session request:Suspend bytes:&seid length:1] ||
+            ![session request:Reconfigure bytes:body length:3+config.length] ||
+            ![session request:Start bytes:&seid length:1]) return ProbeRejected;
+        printf("Reconfigured on existing link: %u Hz\n",rate);
+        if (write(control,"S",1)!=1) return ProbeLink;
+    }
+}
+
+static int splitSend(Signaling *session, uint8_t seid, NSData *config, NSData *caps, Codec codec) {
     uint8_t body[32] = {seid,4,1,0,7,(uint8_t)config.length};
     memcpy(body+6,config.bytes,config.length);
     if (![session request:Configure bytes:body length:6+config.length]) return session.requestError;
@@ -145,26 +207,31 @@ static int splitSend(Signaling *session, uint8_t seid, NSData *config) {
         if (![session request:Start bytes:&seid length:1]) result = session.requestError;
         else if (write(control,"S",1)==1) {
             puts("Start accepted");
-            int code = nextCode(control,streaming ? DBL_MAX : 4);
-            result = code == 'D' ? ProbeSuccess : code > 0 ? code : ProbeLink;
+            result = awaitMedia(session,seid,caps,codec);
         }
     }
     if (!disconnected) [session request:result == ProbeSuccess ? Close : Abort bytes:&seid length:1];
     return result;
 }
 
-static int attempt(IOBluetoothDevice *device, Codec codec) {
+static int attempt(IOBluetoothDevice *device, Codec codec, MediaSession *signal) {
     Signaling *session = [Signaling new];
     session.openTimeout = 2;
     IOBluetoothL2CAPChannel *channel = nil;
     double start = now();
-    IOReturn status = [session openChannel:&channel device:device];
-    printf("Signal status=0x%08x elapsed=%.3f\n",(unsigned)status, now()-start);
-    if (status || !channel) return ProbeSignaling;
-    session.channel = channel;
+    if (signal) {
+        if (![signal open]) return ProbeSignaling;
+        session.signalSocket = signal;
+        printf("Signal opened in place %.3fs\n",now()-start);
+    } else {
+        IOReturn status = [session openChannel:&channel device:device];
+        if (status || !channel) return ProbeSignaling;
+        session.channel = channel;
+    }
     NSData *endpoints = [session request:Discover bytes:NULL length:0];
     if (!endpoints && session.requestError == ProbeTimeout && !cancelled())
         endpoints = [session request:Discover bytes:NULL length:0];
+    if (signal && !endpoints && !cancelled()) return ProbeSignaling;
     printf("Discover: %zu endpoint(s)\n",endpoints.length/2);
     const uint8_t *p = endpoints.bytes;
     int result = endpoints.length ? ProbeFormat : session.requestError ?: ProbeLink;
@@ -178,7 +245,7 @@ static int attempt(IOBluetoothDevice *device, Codec codec) {
         if (p[i] & 2) { result = ProbeBusy; continue; }
         // Let the system finish its initial HFP/AVRCP requests before OPEN.
         while (!disconnected && !cancelled() && now()-start < 2.25) waitFor(0.025);
-        result = disconnected || cancelled() ? ProbeLink : splitSend(session,seid,match);
+        result = disconnected || cancelled() ? ProbeLink : splitSend(session,seid,match,caps,codec);
         break;
     }
     session.channel = nil;
@@ -209,9 +276,8 @@ static AudioObjectID waitForStereo(NSString *name, double timeout, BOOL interrup
     return 0;
 }
 
-// Both IOBluetooth clients must witness link establishment. Once macOS has
-// published A2DP, release its profiles and open the signaling channel in
-// the interval between HAL removal and the underlying link going down.
+// Release macOS profiles, then open signaling in the short interval
+// between the stereo endpoint disappearing and the underlying link closing.
 static BOOL handoffLink(IOBluetoothDevice *device, NSString *name) {
     if (!waitForStereo(name,3.0,YES)) return NO;
     waitFor(0.3);
@@ -258,28 +324,42 @@ static int direct(NSString *name, Codec codec, unsigned quality, BOOL restoreOnl
 
     UInt32 fallbackOutput=0, fallbackEffects=0, fallbackInput=0;
     int result = ProbeBusy;
+    BOOL useSocket = YES;
     for (unsigned round=0; round<3 && !cancelled(); ++round) {
-        if (!releaseLink(device,name)) break;
-        if (!round) {
+        // Only the first attempt reuses a connected headset. Check the
+        // Classic service before disturbing the route. Public IOBluetooth
+        // clients need to witness a fresh connection on fallback.
+        MediaSession *signal = !round && !restoreOnly && speaker ? [MediaSession new] : nil;
+        BOOL inPlace = signal && device.isConnected && [signal lookup:device];
+        if (cancelled()) break;
+        if (runningMic(name)) { result = 16; break; }
+        if (!inPlace && !releaseLink(device,name)) break;
+        disconnected = NO;
+        BOOL warm = inPlace && prepare(device,codec,quality,useSocket);
+        BOOL handoff = warm && handoffLink(device,name);
+        // Snapshot the fallback while the original stereo endpoint is gone,
+        // before a fresh connection can publish a replacement with a new ID.
+        if (!fallbackOutput && (!inPlace || handoff)) {
             fallbackOutput = current(kAudioHardwarePropertyDefaultOutputDevice);
             fallbackEffects = current(kAudioHardwarePropertyDefaultSystemOutputDevice);
             fallbackInput = current(kAudioHardwarePropertyDefaultInputDevice);
         }
-        if (restoreOnly || cancelled()) { result = ProbeSuccess; break; }
-        disconnected = NO;
-        // isConnected can become true before the controller has finished
-        // setting up the link. Don't open PSM 25 on the first ACL event.
-        BOOL warm = prepare(device,codec,quality);
-        [device openConnection];
-        // If a headset cannot retain the ACL during handoff, leave one
-        // final attempt using the original newly established link.
-        BOOL handoff = round < 2 && warm && device.isConnected && handoffLink(device,name);
+        if (restoreOnly || cancelled()) { endMedia(); result = ProbeSuccess; break; }
+        if (!inPlace) {
+            warm = prepare(device,codec,quality,useSocket);
+            if (warm) [device openConnection];
+            // Keep a final attempt for headsets that drop the ACL on handoff.
+            handoff = warm && round < 2 && device.isConnected && handoffLink(device,name);
+        }
+        if (inPlace && !handoff) warm = NO;
         if (runningMic(name)) result = 16;
         else if (warm && device.isConnected && !cancelled()) {
             printf("HAL handoff=%d\n",handoff);
-            result = attempt(device,codec);
+            result = attempt(device,codec,inPlace ? signal : nil);
         } else result = ProbeSignaling;
+        [signal invalidate];
         endMedia();
+        if (result == ProbeMedia) useSocket = NO;
         printf("Attempt %u: %d\n",round+1,result);
         if (result != ProbeSignaling && result != ProbeMedia && result != ProbeTimeout && result != ProbeBusy) break;
         if (round < 2) waitFor(0.25 + 0.2*round);
@@ -298,22 +378,22 @@ int main(int argc, const char **argv) {
     @autoreleasepool {
         setbuf(stdout,NULL);
         signal(SIGPIPE,SIG_IGN);
-        if (argc==6 && !strcmp(argv[1],"--media-wait")) {
+        if (argc==7 && !strcmp(argv[1],"--media-wait")) {
             NSString *uid = NSProcessInfo.processInfo.environment[@"MIXBLOOM_OUTPUT_UID"];
             if (!addressPrefix(uid)) return ProbeArguments;
             Codec codec = !strcmp(argv[2],"v5") ? LHDC : LDAC;
             streaming = !strcmp(argv[5],"live");
             if (!parseProfile(codec,atoi(argv[3]),atoi(argv[4]))) return ProbeArguments;
             IOBluetoothDevice *device = [IOBluetoothDevice deviceWithAddressString:uid];
-            if (!device || device.isConnected) return ProbeMissing;
+            if (!device || !device.isPaired) return ProbeMissing;
             ConnectionListener *listener __attribute__((objc_precise_lifetime)) = [ConnectionListener new];
-            IOReturn start = [device openConnection:listener];
+            IOReturn start = device.isConnected ? noErr : [device openConnection:listener];
             if ((start && !device.isConnected) || write(STDOUT_FILENO,"I",1)!=1 || nextCode(STDOUT_FILENO,25)!='O') return ProbeLink;
             int limits = nextCode(STDOUT_FILENO,1);
             if (limits < 0) return ProbeLink;
             v5Limits = (uint8_t)limits;
             framed = streaming;
-            return runMedia(device,codec);
+            return runMedia(device,codec,!strcmp(argv[6],"classic"));
         }
         if (argc==6 && !strcmp(argv[5],"--direct")) {
             Codec codec = !strcmp(argv[2],"v5") ? LHDC : LDAC;
@@ -321,6 +401,10 @@ int main(int argc, const char **argv) {
             if ((strcmp(argv[2],"v5") && strcmp(argv[2],"ldac")) ||
                 !parseProfile(codec,atoi(argv[3]),quality)) return ProbeArguments;
             streaming = YES;
+            if (!strcmp(argv[1],"--offline") && !NSProcessInfo.processInfo.environment[@"MIXBLOOM_OUTPUT_UID"]) {
+                framed = YES;
+                return encodeStream(codec,nil);
+            }
             return direct([NSString stringWithUTF8String:argv[1]],codec,quality,NO,NO);
         }
 #ifdef MIXBLOOM_DIAGNOSTIC

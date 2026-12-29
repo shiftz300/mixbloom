@@ -86,11 +86,18 @@ func renderChecks(_ hz: Double) {
             check(Array(packed.prefix(6)) == [0, 0, 48, 0, 0, 232], "headset master volume")
             MBPackPCM24(mix, &packed, UInt32(n), 0)
             check(packed.allSatisfy { $0 == 0 }, "headset master mute")
+            for _ in 0..<6 { _ = MBGainRender(gain, &input, &out) }
+            check(MBGainReadPCM24(gain, &packed, UInt32(n)) == n &&
+                  MBGainReadPCM24(gain, &packed, UInt32(n)) == 0, "trim old PCM but retain the latest tap callback")
             for _ in 0..<40 { _ = MBGainRender(gain, &input, &out) }
-            check(MBGainOverflowed(gain) && pcm[0] == 0.5, "backpressure restores local output")
+            check(MBGainOverflowed(gain) && pcm.allSatisfy { $0 == 0 }, "overflow cannot leak audio to local output")
+            check(MBGainReadPCM24(gain, &packed, UInt32(n)) == 0 && !MBGainOverflowed(gain) &&
+                  MBGainRender(gain, &input, &out) && pcm[0] == 0 &&
+                  MBGainReadPCM24(gain, &packed, UInt32(n)) == n, "resume fresh PCM without restarting the tap")
             check(MBGainRedirect(gain, true) && MBGainReadPCM24(gain, &packed, UInt32(n)) == 0,
                   "no queued audio after restarting stream")
             _ = MBGainRedirect(gain, false)
+            check(MBGainRender(gain, &input, &out) && pcm[0] == 0.5, "explicit detach restores local audio")
             input.mBuffers.mDataByteSize -= 8
             check(!MBGainRender(gain, &input, &out) && MBGainFaulted(gain) &&
                   pcm.allSatisfy { $0 == 0 }, "reject mismatched frames and clear output")
@@ -126,9 +133,14 @@ check(switching.connected(["a", "b"], enabled: true) == nil, "no switch on prefe
 check(switching.connected(["b","c"], enabled: true) == "c", "only newly connected headset")
 check(switching.connected(["c"], enabled: true) == nil, "no change on disconnect")
 var profile = CodecProfile()
+check(profile.bitrate == 0, "New LHDC profiles use adaptive quality")
 profile.bitrate = 1000
 profile.rate = 44100
 check(profile.bitrate == 900, "V5 packet size cap")
+var pairedProfile = profile
+pairedProfile.bitrate = 480
+pairedProfile.save(defaults)
+check(CodecProfile.load(defaults).arguments == ["v5","44100","480"], "persist LHDC two-frame tier")
 profile.codec = .ldac
 profile.bitrate = 990
 profile.rate = 88200

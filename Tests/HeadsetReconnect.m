@@ -1,2 +1,2 @@
 #define MIXBLOOM_DIAGNOSTIC 1
-#import "../Experiments/Bluetooth/Direct.m"
+#import "../Sources/CodecProbe/Direct.m"

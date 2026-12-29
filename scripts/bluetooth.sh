@@ -16,7 +16,7 @@ fi
 ldac="$upstream/third_party/libldac"
 v5="$upstream/third_party/liblhdcv5"
 dir=.build/CodecProbe.app/Contents
-source_file=Experiments/Bluetooth/Direct.m
+source_file=Sources/CodecProbe/Direct.m
 binary="$dir/MacOS/CodecProbe"
 if [[ "${1:-}" == --reconnect-test ]]; then
     source_file=Tests/HeadsetReconnect.m
@@ -28,9 +28,14 @@ elif [[ "${1:-}" == --check-transport ]]; then
     binary=.build/CheckBluetooth
 fi
 mkdir -p "$dir/MacOS" "$dir/Resources"
+# Use the pinned LDAC wrapper's normal ABR controller, starting at HQ.
+# Keep the upstream checkout untouched.
+sed 's/quality == kLdacQualityABR ? LDACBT_EQMID_SQ : quality/quality == kLdacQualityABR ? LDACBT_EQMID_HQ : quality/' \
+    "$ldac/ldac_a2dp.c" > .build/ldac_a2dp.c
+grep -q 'quality == kLdacQualityABR ? LDACBT_EQMID_HQ : quality' .build/ldac_a2dp.c
 clang -mmacosx-version-min="$minimum" -Werror=unguarded-availability -O2 -ffp-contract=off -fwrapv -fobjc-arc -framework Foundation -framework IOBluetooth -framework CoreAudio \
     -I"$ldac" -I"$ldac/inc" -I"$ldac/abr/inc" -I"$v5/include" \
-    "$ldac"/{src/ldaclib.c,src/ldacBT.c,abr/src/ldacBT_abr.c,ldac_a2dp.c} \
+    "$ldac"/{src/ldaclib.c,src/ldacBT.c,abr/src/ldacBT_abr.c} .build/ldac_a2dp.c \
     "$v5"/src/*.c "$source_file" -o "$binary"
 if [[ "${1:-}" == --check-transport ]]; then exec "$binary"; fi
 for library in libldac liblhdcv5; do
