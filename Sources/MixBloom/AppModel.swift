@@ -17,6 +17,10 @@ import UniformTypeIdentifiers
     }
 
     var snapshot: Snapshot?
+    var directHeadset: StreamStatus? {
+        guard enabled, let stream = snapshot?.stream, stream.sending, stream.output != nil else { return nil }
+        return stream
+    }
     var panelVisible = false
     // Keep the last report across menu openings, but never across connections.
     private(set) var batteries: [String: HeadsetBattery] = [:]

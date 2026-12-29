@@ -79,13 +79,30 @@ func renderChecks(_ hz: Double) {
             defer { MBGainFree(other) }
             var mix = [Float](repeating: 0, count: 2*n)
             check(MBGainRender(gain, &input, &out) && MBGainRedirect(other, true) &&
-                  MBGainRender(other, &input, &out) && MBGainMix(other, &mix, UInt32(n)) == n &&
+                  MBGainRender(other, &input, &out) && MBGainMix(other, &mix, UInt32(n)) == 0 &&
+                  MBGainMix(gain, &mix, UInt32(n)) == 0 && mix.allSatisfy { $0 == 0 },
+                  "prime direct Bluetooth once without consuming the first callback")
+            check(MBGainMix(other, &mix, UInt32(n)) == n &&
                   MBGainMix(gain, &mix, UInt32(n)) == n && mix[0] == 0.75 && mix[1] == -0.375,
                   "mix two apps once at their independent levels")
             MBPackPCM24(mix, &packed, UInt32(n), 0.5)
             check(Array(packed.prefix(6)) == [0, 0, 48, 0, 0, 232], "headset master volume")
             MBPackPCM24(mix, &packed, UInt32(n), 0)
             check(packed.allSatisfy { $0 == 0 }, "headset master mute")
+            // A 10 ms callback occasionally arrives one period late, then
+            // two arrive together. Pull in 5 ms ticks including 220/221.
+            MBGainDiscard(other)
+            var delivered = 0
+            for period in 0..<500 {
+                let callbacks = period % 31 == 10 ? 0 : (period % 31 == 11 ? 2 : 1)
+                for _ in 0..<callbacks { precondition(MBGainRender(other, &input, &out)) }
+                for frames in [n / 2, n - n / 2] {
+                    let read = MBGainMix(other, &mix, UInt32(frames))
+                    precondition(read == (period == 0 ? 0 : frames))
+                    delivered += Int(read)
+                }
+            }
+            check(delivered == 499*n && !MBGainOverflowed(other), "absorb late callbacks without gaps @ \(hz)")
             for _ in 0..<6 { _ = MBGainRender(gain, &input, &out) }
             check(MBGainReadPCM24(gain, &packed, UInt32(n)) == n &&
                   MBGainReadPCM24(gain, &packed, UInt32(n)) == 0, "trim old PCM but retain the latest tap callback")

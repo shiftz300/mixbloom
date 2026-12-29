@@ -49,7 +49,7 @@ cat > "$dir/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>com.shiftz300.MixBloom.CodecProbe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>$minimum</string>
-<key>NSBluetoothAlwaysUsageDescription</key><string>切换编码时会重连所选耳机并发送应用音频。</string>
+<key>NSBluetoothAlwaysUsageDescription</key><string>连接所选耳机并通过 LHDC 或 LDAC 发送音频。</string>
 </dict></plist>
 PLIST
 codesign --force --sign "${CODE_SIGN_IDENTITY:--}" "${dir%/Contents}"

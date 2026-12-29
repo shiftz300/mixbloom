@@ -19,10 +19,12 @@ import BloomCore
     }
 
     private func displaySpeaker(_ output: SoundDevice?) {
-        let stream = model.snapshot?.stream
-        let direct = stream?.output != nil && stream?.sending == true
-        let level = direct ? stream?.volume : output?.volume
-        let name = SpeakerSymbol.name(volume: level, muted: direct ? stream?.muted : output?.muted)
+        let stream = model.directHeadset
+        let level = stream?.volume ?? output?.volume
+        let name = SpeakerSymbol.name(volume: level, muted: stream?.muted ?? output?.muted)
+        item.button?.setAccessibilityValue(stream.map {
+            $0.deviceName + " " + ($0.muted ? "静音" : "\(Int(($0.volume * 100).rounded()))%")
+        })
         item.button?.appearsDisabled = !model.enabled
         guard name != currentSymbol else { return }
         currentSymbol = name
@@ -66,11 +68,16 @@ import BloomCore
         center.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
         model.audio.start(model.rules, enabled: model.enabled)
-        if CommandLine.arguments.contains("--panel") { toggle() }
-        if CommandLine.arguments.contains("--settings") { settings() }
+        if !UserDefaults.standard.bool(forKey: "permissionsPresented") {
+            settings(permissions: true)
+        } else if CommandLine.arguments.contains("--settings") {
+            settings()
+        } else if CommandLine.arguments.contains("--panel") {
+            toggle()
+        }
     }
 
-    @objc private func sleeping() { panel.dismiss(); model.endTest(); model.audio.stop() }
+    @objc private func sleeping() { panel.dismiss(); stopAudio() }
     @objc private func waking() { model.resetBluetooth(); model.audio.start(model.rules, enabled: model.enabled) }
     @objc private func statusClick(_ button: NSStatusBarButton) {
         guard let event = NSApp.currentEvent,
@@ -99,10 +106,10 @@ import BloomCore
         panel.show(below: button)
     }
 
-    private func settings() {
+    private func settings(permissions: Bool = false) {
         panel.dismiss()
         if settingsWindow == nil {
-            let window = makeSettingsWindow(model: model)
+            let window = makeSettingsWindow(model: model, permissions: permissions)
             window.styleMask = [.titled, .closable, .miniaturizable]
             window.title = "MixBloom 设置"
             window.isReleasedWhenClosed = false
@@ -119,9 +126,13 @@ import BloomCore
         return true
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
+    private func stopAudio() {
         model.endTest()
         model.audio.stop()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopAudio()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 }

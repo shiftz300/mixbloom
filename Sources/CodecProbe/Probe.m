@@ -6,6 +6,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <poll.h>
+#include <sys/event.h>
 #include <time.h>
 #include <errno.h>
 #include <ctype.h>
@@ -91,12 +92,16 @@ static uint32_t uptimeMS(void) {
     return (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000);
 }
 static uint64_t trimmed;
+// Age of the oldest retained chunk in this block. A non-full socket
+// alone cannot distinguish a fresh block from a stalled producer.
+static unsigned pcmAgeMS;
 
 static int readPCM(uint8_t *dst, size_t n) {
     if (!framed) return nextBlock(dst,n);
     static size_t remaining;
     static uint32_t stamp;
     size_t filled = 0;
+    uint32_t oldest = 0;
     while (filled < n) {
         if (!remaining) {
             uint16_t header[2];
@@ -116,13 +121,17 @@ static int readPCM(uint8_t *dst, size_t n) {
         size_t count = MIN(remaining,n-filled);
         int status = nextBlock(dst+filled,count);
         if (status <= 0) return status;
+        if (!filled) oldest = stamp;
         remaining -= count;
         filled += count;
         // Do not discard the quality command or break chunk alignment.
-        if (uptimeMS() - stamp > 90) {
+        // Keep brief 100–150 ms controller pauses intact. Always trim
+        // before the 200 ms producer capacity becomes a long replay.
+        uint32_t now = uptimeMS();
+        if (now - stamp > 180) {
             trimmed += filled / 6;
             filled = 0;
-        }
+        } else if (filled == n) pcmAgeMS = now - oldest;
     }
     return 1;
 }
@@ -136,11 +145,19 @@ static unsigned rate = 48000, kbps = 400;
 static int tier = kLdacQualityABR;
 static BOOL adaptiveV5;
 
-static const unsigned v5Levels[] = {256,320,400,480,500,525,550,600,700,750,800,825,850,900,1000};
+static const unsigned v5Levels[] = {256,320,400,480,500,525,550,575,600,625,650,675,700,750,800,825,850,900,1000};
+
+enum { V5LevelCount = sizeof v5Levels / sizeof *v5Levels };
+
+// At 44.1 kHz each 240-sample frame lasts 5.44 ms. Four frames
+// fit the 672-byte channel at 240 kbps, but only three fit at 256.
+static unsigned v5Level(unsigned index, unsigned hz) {
+    return !index && hz == 44100 ? 240 : v5Levels[index];
+}
 
 static unsigned bestV5(unsigned hz, uint8_t limits, unsigned payload) {
-    for (size_t i = sizeof v5Levels / sizeof *v5Levels; i > 0; --i) {
-        unsigned candidate = v5Levels[i-1];
+    for (size_t i = V5LevelCount; i > 0; --i) {
+        unsigned candidate = v5Level(i-1,hz);
         uint32_t bytes;
         if (supportsV5(limits,candidate) && !lhdcv5_enc_frame_bytes(hz,candidate,&bytes) &&
             bytes <= payload) return candidate;
@@ -152,7 +169,10 @@ typedef struct {
     double congested, clear, lastChange, window, probeAfter, lastSample;
     uint32_t clock;
     unsigned depth, paired;
-    double singleFrameAfter;
+    BOOL promoted;
+    // A failed lower tier must not erase the cooldown of a higher one.
+    double retryAfter[V5LevelCount];
+    unsigned char strikes[V5LevelCount];
 } LinkTrend;
 
 // Above this tier two 5 ms frames no longer fit in one media packet.
@@ -160,13 +180,68 @@ typedef struct {
 static unsigned pairedV5(unsigned hz, uint8_t limits, unsigned payload) {
     unsigned samples = hz == 44100 ? 240 : hz / 200;
     unsigned ceiling = (unsigned)((uint64_t)payload * 8 * hz / (2 * samples * 1000));
-    for (size_t i = sizeof v5Levels / sizeof *v5Levels; i > 0; --i) {
-        unsigned candidate = v5Levels[i-1];
+    for (size_t i = V5LevelCount; i > 0; --i) {
+        unsigned candidate = v5Level(i-1,hz);
         uint32_t size;
         if (candidate <= ceiling && supportsV5(limits,candidate) &&
             !lhdcv5_enc_frame_bytes(hz,candidate,&size) && size <= payload/2) return candidate;
     }
     return 0;
+}
+
+// A single-frame tier can double packet frequency for just 25 kbps
+// more. In adaptive mode, vary the share of single-frame packets instead.
+// Budget by audio frames, never by packet count. A pair earns twice the
+// difference from the target, a single spends the difference to the peak.
+// The encoder applies changes at the next empty packet boundary.
+static unsigned v5PacketRate(unsigned target, unsigned pair, unsigned peak,
+                             BOOL triples, unsigned *credit) {
+    if (!pair || target == pair) return target;
+    // A 400 kbps packet normally consumes the same number of slots as
+    // 480. Under pressure alternate 3- and 2-frame packets where possible.
+    BOOL low = target < pair;
+    if (low && !triples) return target;
+    unsigned lo = low ? 320 : pair;
+    unsigned hi = low ? pair : peak;
+    if (target <= lo || target >= hi) return target;
+    unsigned cost = (hi - target) * (low ? 2 : 1);
+    if (*credit >= cost) {
+        *credit -= cost;
+        return hi;
+    }
+    *credit += (target - lo) * (low ? 3 : 2);
+    return lo;
+}
+
+static LinkTrend afterV5Change(LinkTrend previous, unsigned current, unsigned target, double now) {
+    LinkTrend next = {.promoted = target > current};
+    memcpy(next.retryAfter,previous.retryAfter,sizeof next.retryAfter);
+    memcpy(next.strikes,previous.strikes,sizeof next.strikes);
+    if (target >= current) return next;
+    next.probeAfter = now + 3;
+    // Allow a quick recovery from startup, including 320 -> 400. Once
+    // an actual upward probe fails, remember it even below the pair tier.
+    if (current > previous.paired || previous.promoted) {
+        for (unsigned i=0; i<V5LevelCount; ++i) {
+            if (v5Level(i,rate) != current) continue;
+            if (now > next.retryAfter[i] + 30) next.strikes[i] = 0;
+            unsigned strikes = MIN(next.strikes[i] + 1, 4);
+            next.strikes[i] = strikes;
+            unsigned base = current > previous.paired ? 15 : 6;
+            next.retryAfter[i] = now + MIN(60,base << (strikes-1));
+            break;
+        }
+    }
+    return next;
+}
+
+// Count real wait time as well as visible queue depth. poll can return
+// just before its timeout on every packet without ever setting lastPressure.
+static unsigned v5DepthMS(unsigned queuedMS, unsigned ageMS, BOOL pressure) {
+    // A partial block can wait for the next 5 ms producer tick.
+    unsigned age = ageMS > 6 ? ageMS - 6 : 0;
+    if (pressure) return MAX(age,queuedMS);
+    return age >= 25 ? age : 0;
 }
 
 // Only adaptive mode changes quality. Filter single bursts, back off
@@ -177,22 +252,27 @@ static unsigned v5Target(LinkTrend *trend, unsigned current, unsigned queuedMS,
         if (!trend->congested || queuedMS + 8 < trend->depth) {
             trend->congested = now;
             trend->depth = queuedMS;
-        }
+        } else if (queuedMS > trend->depth) trend->depth = queuedMS;
     } else trend->congested = 0;
-    // A single queued packet is normal. Preserve the recovery window
-    // across small bursts but restart it on significant pressure.
+    // Only a continuous clear interval earns an upward probe. A moderate
+    // queue can persist without justifying a downgrade.
     if (queuedMS < 25) {
         if (!trend->clear) trend->clear = now;
-    } else if (queuedMS >= 45) trend->clear = 0;
+    } else trend->clear = 0;
     BOOL down = trend->congested && now-trend->congested >= 0.10 && now-trend->lastChange >= 0.4;
-    BOOL up = now >= trend->probeAfter && queuedMS < 25 && trend->clear && now-trend->clear >= 3;
+    double settle = current < trend->paired ? 1.5 : 3;
+    BOOL up = now >= trend->probeAfter && queuedMS < 25 && trend->clear && now-trend->clear >= settle;
     if (!down && !up) return current;
     unsigned target = current;
-    for (unsigned i=0; i<sizeof v5Levels/sizeof *v5Levels; ++i) {
-        unsigned candidate = v5Levels[i];
+    for (unsigned i=0; i<V5LevelCount; ++i) {
+        unsigned candidate = v5Level(i,rate);
         if ((down && candidate >= current) || (up && candidate <= current)) continue;
         uint32_t size;
         if (!supportsV5(limits,candidate) || lhdcv5_enc_frame_bytes(rate,candidate,&size) || size>payload) continue;
+        if (up && now < trend->retryAfter[i]) {
+            trend->probeAfter = trend->retryAfter[i];
+            return current;
+        }
         target = candidate;
         if (up) break;
     }
@@ -218,9 +298,20 @@ static unsigned v5LiveTarget(LinkTrend *trend, unsigned current, unsigned queued
         trend->clock = clock;
         trend->lastChange = now;
         trend->paired = pairedV5(rate,v5Limits,payload);
-        if (current == trend->paired) trend->probeAfter = MAX(trend->probeAfter,trend->singleFrameAfter);
     }
     const double elapsed = now - trend->window;
+    // With less than half of the PCM lifetime left, waiting for another
+    // 250 ms window risks dropping audio. Require growing or sustained
+    // pressure so a single late wakeup that drains gets no extra penalty.
+    if (queuedMS >= 85 && trend->congested && now - trend->congested >= 0.035 &&
+        queuedMS + 8 >= trend->depth && now - trend->lastChange >= 0.05) {
+        if (payload >= 658 && payload <= 665 && supportsV5(v5Limits,320)) {
+            unsigned floorRate = v5Level(0,rate);
+            if (current > floorRate && (queuedMS >= 115 || current <= 320)) return floorRate;
+            if (current > 320 && current <= trend->paired) return 320;
+        }
+        if (trend->paired && current > trend->paired) return trend->paired;
+    }
     if (elapsed >= 0.10) {
         const double pace = (uint32_t)(clock - trend->clock) / (rate * elapsed);
         // A late individual write can recover. A growing queue AND a large
@@ -235,12 +326,12 @@ static unsigned v5LiveTarget(LinkTrend *trend, unsigned current, unsigned queued
             trend->window = now;
             trend->clock = clock;
             if (queuedMS >= 25 && pace < 0.93) {
-                if (trend->paired && current > trend->paired) return trend->paired;
-                // Below the two-frame ceiling, back off one tier, then
+                if (trend->paired && current > trend->paired && (pace < 0.80 || queuedMS >= 45)) return trend->paired;
+                // Under moderate pressure back off one tier, then
                 // measure again. A single poor window must not skip tiers.
                 if (now - trend->lastChange >= 0.4) {
-                    for (size_t i=sizeof v5Levels/sizeof *v5Levels; i>0; --i) {
-                        unsigned candidate = v5Levels[i-1];
+                    for (size_t i=V5LevelCount; i>0; --i) {
+                        unsigned candidate = v5Level(i-1,rate);
                         if (candidate < current && supportsV5(v5Limits,candidate)) return candidate;
                     }
                 }
@@ -248,9 +339,7 @@ static unsigned v5LiveTarget(LinkTrend *trend, unsigned current, unsigned queued
             if (pace > 1.02) trend->congested = 0;
         }
     }
-    unsigned next = v5Target(trend,current,queuedMS,now,v5Limits,payload);
-    if (trend->paired && current > trend->paired && next < current) return trend->paired;
-    return next;
+    return v5Target(trend,current,queuedMS,now,v5Limits,payload);
 }
 
 // Allow one extra short packet to cover scheduling jitter. After a
@@ -259,6 +348,24 @@ static double nextMediaTime(double deadline, double now, unsigned samples, unsig
     double interval = samples / (double)hz;
     double credit = interval < 0.006 && now - deadline <= 0.030 ? 1.0 : 0.25;
     return MAX(deadline,now - credit*interval) + interval / (behind ? 1.15 : 1.05);
+}
+
+// A coalesced wakeup can consume much of a 5 ms frame. Use one kernel
+// timer per socket stream and recompute the delay after servicing callbacks.
+static void waitForPacket(int timer, double deadline) {
+    [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:NSDate.date];
+    while (!disconnected) {
+        double remaining = deadline - NSProcessInfo.processInfo.systemUptime;
+        if (remaining <= 0) return;
+        struct kevent change, event;
+        EV_SET(&change,1,EVFILT_TIMER,EV_ADD|EV_ONESHOT,NOTE_CRITICAL|NOTE_NSECONDS,
+               (intptr_t)(remaining*1e9)+1,NULL);
+        int rc = kevent(timer,&change,1,&event,1,NULL);
+        if (rc == 1 && !(event.flags & EV_ERROR)) return;
+        if (rc < 0 && errno == EINTR) continue;
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:remaining]];
+        return;
+    }
 }
 
 static unsigned queuedPCM(void) {
@@ -292,22 +399,25 @@ static BOOL parseProfile(Codec codec, unsigned hz, unsigned quality) {
     return YES;
 }
 
-static NSData *configuration(NSData *caps, Codec codec) {
+static NSData *matchingConfiguration(NSData *caps, Codec codec, uint8_t rates, BOOL checkTier) {
     const uint8_t *p = caps.bytes;
     size_t remain = caps.length;
-    const uint8_t ldac[] = { 0, 255, 0x2d, 1, 0, 0, 0xaa, 0, rateBit(), 1 };
-    uint8_t v5[] = { 0, 255, 0x3a, 5, 0, 0, 0x35, 0x4c, rateBit(), 2, 0x11, 0, 0 };
+    uint8_t ldac[] = { 0, 255, 0x2d, 1, 0, 0, 0xaa, 0, rates, 1 };
+    uint8_t v5[] = { 0, 255, 0x3a, 5, 0, 0, 0x35, 0x4c, rates, 2, 0x11, 0, 0 };
     while (remain >= 2) {
         uint8_t category = p[0], length = p[1];
         if (length + 2 > remain) return nil;
         remain -= length + 2;
         p += 2;
-        if (category == 7 && length >= 10 && (p[8] & rateBit())) {
-            if (codec == LDAC && length == sizeof ldac && !memcmp(p, ldac, 8) && (p[9] & 1))
+        if (category == 7 && length >= 10 && (p[8] & rates)) {
+            if (codec == LDAC && length == sizeof ldac && !memcmp(p, ldac, 8) && (p[9] & 1)) {
+                ldac[8] &= p[8];
                 return [NSData dataWithBytes:ldac length:sizeof ldac];
+            }
             if (codec == LHDC && length == sizeof v5 && !memcmp(p, v5, 8) &&
                 (p[9] & 2) && (p[10] & 0x11) == 0x11) {
-                if (!adaptiveV5 && !supportsV5(p[9],kbps)) return nil;
+                if (checkTier && !adaptiveV5 && !supportsV5(p[9],kbps)) return nil;
+                v5[8] &= p[8];
                 v5[9] |= p[9] & 0xf0;
                 return [NSData dataWithBytes:v5 length:sizeof v5];
             }
@@ -315,6 +425,10 @@ static NSData *configuration(NSData *caps, Codec codec) {
         p += length;
     }
     return nil;
+}
+
+static NSData *configuration(NSData *caps, Codec codec) {
+    return matchingConfiguration(caps,codec,rateBit(),YES);
 }
 
 // libldac batches up to 660 bytes of frames, which becomes 673 bytes with
@@ -372,13 +486,14 @@ static BOOL packets(Codec codec, MediaWrites *writer) {
     ldac_a2dp *ldac = NULL;
     lhdcv5_enc_t *v5 = NULL;
     BOOL ok = NO;
+    int timer = streaming && writer.socket ? kqueue() : -1;
     if (codec == LDAC) {
         ldac = ldac_a2dp_open(rate, kLdacChannelStereo, tier, sizeof batch, error, sizeof error);
         if (!ldac) goto end;
         block = (uint32_t)ldac_a2dp_frames_per_call(ldac);
     } else {
         v5 = lhdcv5_enc_new(LHDC_VERSION_1);
-        // Permit three frames at 320 kbps when the MTU fits. The encoder
+        // Permit up to four frames at the recovery tier. The encoder
         // still emits a single frame immediately at the highest tiers.
         if (!v5 || lhdcv5_enc_init_encoder(v5, rate, 24, LHDC_QUALITY_LOW0, mtu-14, LHDC_ENC_INTERVAL_20MS) ||
             lhdcv5_enc_set_bitrate_kbps(v5, kbps) ||
@@ -391,6 +506,12 @@ static BOOL packets(Codec codec, MediaWrites *writer) {
     unsigned reported = 0;
     BOOL acknowledged = NO, boundary = YES, qualityAck = NO, behind = NO;
     LinkTrend trend = {0};
+    const unsigned pair = v5 ? pairedV5(rate,v5Limits,mtu-14) : 0;
+    const unsigned peak = v5 ? bestV5(rate,v5Limits,mtu-14) : 0;
+    // Limit the 3/2-frame combination to the verified MTU range.
+    BOOL triples = mtu >= 672 && mtu <= 679 && supportsV5(v5Limits,320);
+    unsigned packetRate = kbps, credit = 0;
+    uint64_t lastTrim = 0;
     trimmed = 0;
     double lastTick = start, earliest = start;
     for (uint64_t fed = 0; streaming || fed + block <= rate; fed += block) {
@@ -426,7 +547,8 @@ static BOOL packets(Codec codec, MediaWrites *writer) {
                         if (quality >= 320 && quality <= 1000 && supportsV5(v5Limits,quality) &&
                             !lhdcv5_enc_frame_bytes(rate,quality,&size) && size <= mtu-14 &&
                             !lhdcv5_enc_set_bitrate_kbps(v5,quality)) {
-                            kbps = quality;
+                            packetRate = kbps = quality;
+                            credit = 0;
                             adaptiveV5 = automatic;
                             trend = (LinkTrend){0};
                             qualityAck = YES;
@@ -441,16 +563,34 @@ static BOOL packets(Codec codec, MediaWrites *writer) {
                     int depth = (int)(queued / (rate / 100));
                     if (ldac_a2dp_tick_abr(ldac,depth,MIN(0.25,now-lastTick),error,sizeof error)<0) goto end;
                 } else if (v5 && adaptiveV5 && acknowledged && boundary && !qualityAck) {
-                    unsigned target = v5LiveTarget(&trend,kbps,queued*1000u/rate,now,clock-writer.frames,mtu-14);
-                    if (target != kbps && !lhdcv5_enc_set_bitrate_kbps(v5,target)) {
-                        // Let a lower tier settle before trying an expensive tier again.
-                        double retry = trend.singleFrameAfter;
-                        if (kbps > trend.paired && target == trend.paired) retry = now + 30;
-                        trend = (LinkTrend){.probeAfter = target < kbps ? now + 9 : 0,
-                                            .singleFrameAfter = retry};
+                    // A pending ticket can already be empty while PCM arrives
+                    // in chunks. Require a recent socket stall before treating
+                    // input jitter as congestion. Public writes use completion.
+                    BOOL pressure = !writer.socket || now - writer.lastPressure <= 0.25;
+                    unsigned depth = v5DepthMS(queued*1000u/rate,framed ? pcmAgeMS : 0,pressure);
+                    if (lastTrim != trimmed) {
+                        if (!lastTrim || !trend.lastSample || now - trend.lastSample > 0.05)
+                            fprintf(stderr,"Late PCM at %.3fs: %u kbps, %u ms queued, %llu frames discarded in total\n",
+                                    now-start,kbps,depth,(unsigned long long)trimmed);
+                        lastTrim = trimmed;
+                        trend.clear = 0;
+                        trend.probeAfter = MAX(trend.probeAfter,now+3);
+                    }
+                    unsigned target = v5LiveTarget(&trend,kbps,depth,now,clock-writer.frames,mtu-14);
+                    // On a fresh link, waiting through every intermediate
+                    // tier can exhaust the 180 ms PCM budget. Use three-frame
+                    // packets if the socket has stalled and 60 ms is queued.
+                    if (!firstSequence && now-start < 1 && writer.socket && triples && depth >= 60 && kbps > 320)
+                        target = MIN(target,320u);
+                    if (target != kbps) {
+                        trend = afterV5Change(trend,kbps,target,now);
+                        credit = 0;
                         kbps = target;
                         fprintf(stderr,"Adaptive LHDC V5: %u kbps\n",kbps);
                     }
+                    unsigned next = v5PacketRate(kbps,pair,peak,triples,&credit);
+                    if (next != packetRate && lhdcv5_enc_set_bitrate_kbps(v5,next)) goto end;
+                    packetRate = next;
                 }
                 lastTick = now;
             }
@@ -493,7 +633,8 @@ static BOOL packets(Codec codec, MediaWrites *writer) {
                 if (writer) {
                     double now = NSProcessInfo.processInfo.systemUptime;
                     double delay = (streaming ? earliest : start + clock/(double)rate) - now;
-                    if (delay > 0) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:delay]];
+                    if (timer >= 0) waitForPacket(timer,earliest);
+                    else if (delay > 0) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:delay]];
                     else if (streaming) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:NSDate.date];
                     if (disconnected) goto end;
                     if (framed) earliest = nextMediaTime(earliest,NSProcessInfo.processInfo.systemUptime,samples,rate,behind);
@@ -530,6 +671,7 @@ static BOOL packets(Codec codec, MediaWrites *writer) {
            codec == LDAC ? "LDAC" : "LHDC V5", writer ? "transmit" : "offline",
            rate, ldac ? ldac_a2dp_bitrate_kbps(ldac) : kbps, sequence, clock, mtu);
 end:
+    if (timer >= 0) close(timer);
     if (writer) fprintf(stderr,"Media writes: completed=%u peak=%u status=0x%08x maxCall=%.2fms maxWait=%.2fms space=%u retries=%u\n",
                          writer.completed,writer.peak,(unsigned)writer.error,writer.longestCall*1000,writer.longestWait*1000,
                          writer.spaceEvents,writer.retries);

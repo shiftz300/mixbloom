@@ -31,7 +31,6 @@ public final class AudioCoordinator: @unchecked Sendable {
     private var watchdog: DispatchSourceTimer?
     private var stream: BluetoothStream?
     private var clockDeadline: DispatchTime?
-    private var queuedOutput: (SoundDevice, CodecProfile, Float, Bool)?
 
     public init(deliver: @escaping @MainActor @Sendable (Snapshot) -> Void) {
         self.deliver = deliver
@@ -52,7 +51,6 @@ public final class AudioCoordinator: @unchecked Sendable {
         queue.async {
             self.processingEnabled = enabled
             if !enabled {
-                self.queuedOutput = nil
                 self.finishStream()
             }
             self.refresh()
@@ -92,7 +90,6 @@ public final class AudioCoordinator: @unchecked Sendable {
                     return
                 }
                 if case .select = control {
-                    self.queuedOutput = nil
                     self.finishStream()
                 }
             }
@@ -117,7 +114,6 @@ public final class AudioCoordinator: @unchecked Sendable {
     }
 
     private func reset() {
-        queuedOutput = nil
         finishStream()
         observe([])
         for key in Array(sessions.keys) { remove(key) }
@@ -290,21 +286,19 @@ public final class AudioCoordinator: @unchecked Sendable {
                 guard current.output?.uid == device.uid, !current.closing else { return }
                 let status = current.status
                 guard status.profile != profile else { return }
-                if status.profile.codec == profile.codec {
-                    current.changeBitrate(profile)
+                guard profile.codec.rates.contains(Int(current.route.rate)) else {
+                    self.refresh("编码不支持当前采样率")
                     return
                 }
-                self.queuedOutput = (device, profile, status.volume, status.muted)
-                self.finishStream()
-                self.refresh()
+                let accepted = current.changeProfile(profile)
+                self.refresh(accepted ? nil : "当前连接不支持该编码或采样率")
             } else {
                 self.connectOutput(device, profile)
             }
         }
     }
 
-    private func connectOutput(_ requested: SoundDevice, _ profile: CodecProfile,
-                               volume: Float? = nil, muted: Bool? = nil) {
+    private func connectOutput(_ requested: SoundDevice, _ profile: CodecProfile) {
         let inventory = Inventory()
         guard let destination = inventory.outputs.first(where: { $0.uid == requested.uid && $0.isBluetooth }),
               let source = inventory.clock(for: destination), let clock = source.stream else {
@@ -316,13 +310,11 @@ public final class AudioCoordinator: @unchecked Sendable {
         let route = Route(device: source.id, uid: source.uid, stream: clock, rate: source.rate, processes: [])
         do {
             try beginStream("", route, destination, selected, direct: true)
-            stream?.setLevel(volume: volume, muted: muted)
         } catch { refresh(String(describing: error)) }
     }
 
     public func stopStream() {
         queue.async {
-            self.queuedOutput = nil
             self.finishStream()
             self.refresh()
         }
@@ -369,12 +361,8 @@ public final class AudioCoordinator: @unchecked Sendable {
             guard let self, let current = self.stream, current.child === process, !self.stopped else { return }
             guard !current.child.isRunning else { self.waitForRelease(current); return }
             self.stream = nil
-            let next = self.queuedOutput
-            self.queuedOutput = nil
             if current.child.terminationStatus == 15 {
                 self.refresh("耳机未恢复立体声，请重新连接")
-            } else if let (device, profile, volume, muted) = next {
-                self.connectOutput(device, profile, volume: volume, muted: muted)
             } else {
                 self.refresh()
             }
@@ -538,12 +526,30 @@ extension AudioCoordinator {
                 }
                 print("PASS same sender resumed after 4.16s backpressure without replaying the gap")
             }
+            let pid = link.child.processIdentifier
+            var other = profile
+            other.codec = codec == .v5 ? .ldac : .v5
+            other.rate = profile.rate
+            link.changeProfile(other)
+            let switched = DispatchTime.now() + .seconds(2)
+            while link.status.profile != other && DispatchTime.now() < switched { Thread.sleep(forTimeInterval: 0.01) }
+            guard link.status.profile == other, link.child.processIdentifier == pid else {
+                throw AudioError("Codec switch replaced sender or failed")
+            }
+            link.changeProfile(profile)
+            let returned = DispatchTime.now() + .seconds(2)
+            while link.status.profile != profile && DispatchTime.now() < returned { Thread.sleep(forTimeInterval: 0.01) }
+            guard link.status.profile == profile, link.child.processIdentifier == pid else {
+                throw AudioError("Return codec switch failed")
+            }
+            print("PASS codec round trip on same sender")
             let before = link.transferredBytes
             profile.bitrate = highest
-            link.changeBitrate(profile)
+            link.changeProfile(profile)
             Thread.sleep(forTimeInterval: 2.25)
             let frames = (link.transferredBytes - before) / 6
-            guard frames >= 2 * 96000, link.child.isRunning, link.status.bitrate == profile.bitrate else {
+            guard frames >= 2 * 96000, link.child.isRunning, link.child.processIdentifier == pid,
+                  link.status.profile == profile, link.status.bitrate == profile.bitrate else {
                 throw AudioError("Control stall interrupted sender: \(frames) frames")
             }
             print("PASS \(codec.title) 96 kHz kept sending and acknowledged \(profile.bitrate) kbps during 2.25s control stall")
@@ -552,7 +558,8 @@ extension AudioCoordinator {
                 link.follow(Route(device: 0, uid: route.uid, stream: 0, rate: Double(rate), processes: []))
                 let end = DispatchTime.now() + .seconds(2)
                 while link.status.profile.rate != rate && DispatchTime.now() < end { Thread.sleep(forTimeInterval: 0.01) }
-                guard link.status.profile.rate == rate, link.child.isRunning, link.status.bitrate == profile.bitrate else {
+                guard link.status.profile.rate == rate, link.child.isRunning, link.child.processIdentifier == pid,
+                      link.status.bitrate == profile.bitrate else {
                     throw AudioError("Sender did not confirm new clock")
                 }
             }
@@ -704,7 +711,7 @@ extension AudioCoordinator {
             setProcessingEnabled(false)
             rescan()
             guard queue.sync(execute: {
-                !stopped && !processingEnabled && sessions.isEmpty && stream == nil && queuedOutput == nil &&
+                !stopped && !processingEnabled && sessions.isEmpty && stream == nil &&
                 !observers.isEmpty && rules[sourceID] == active
             }) else { throw AudioError("Switch failed to release processing and retain rules") }
             setProcessingEnabled(true)

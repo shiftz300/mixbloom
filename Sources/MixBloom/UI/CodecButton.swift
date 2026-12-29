@@ -49,7 +49,6 @@ func makeCodecMenu(device: SoundDevice, model: AppModel) -> NSMenu {
     menu.addItem(CodecItem("系统", selected: profile == nil) { select(nil) })
     for codec in CodecProfile.Codec.allCases {
         let item = CodecItem(codec.title, selected: codec == profile?.codec) { select(codec) }
-        if codec != profile?.codec { item.toolTip = "切换编码会重新连接耳机" }
         menu.addItem(item)
     }
     guard let profile else { return menu }

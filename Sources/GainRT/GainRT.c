@@ -11,6 +11,7 @@ enum { fifoFrames = 16384 };
 typedef struct {
     _Atomic(unsigned) read, write, chunk;
     _Atomic(bool) overflow;
+    unsigned primedFrames; // sender only, reset while detached or on discard
     float samples[fifoFrames][2];
 } PCMQueue;
 
@@ -21,7 +22,7 @@ struct MBGain {
     _Atomic(bool) invalid;
     _Atomic(unsigned) callbacks;
     float previous, current, step;
-    unsigned ramp, remaining, jitterFrames;
+    unsigned ramp, remaining, jitterFrames, primeFrames;
     UInt32 tapOffset;
 #ifdef DEBUG
     _Atomic(bool) marker, mutedMarker;
@@ -41,6 +42,7 @@ MBGain *MBGainCreate(float volume, double rate) {
         s->target = s->previous = s->current = clamp(volume);
         s->ramp = (unsigned)fmax(1, rate * 0.005);
         s->jitterFrames = (unsigned)(rate * 0.040);
+        s->primeFrames = (unsigned)(rate * 0.010);
     }
     return s;
 }
@@ -58,6 +60,7 @@ bool MBGainRedirect(MBGain *s, bool enabled) {
     // Retain the allocation until IOProc destruction so a concurrent render
     // can finish. The consumer skips queued frames on the next activation.
     if (enabled) {
+        s->fifo->primedFrames = 0;
         atomic_store(&s->fifo->read, atomic_load(&s->fifo->write));
         atomic_store(&s->fifo->overflow, false);
     }
@@ -68,6 +71,7 @@ bool MBGainRedirect(MBGain *s, bool enabled) {
 void MBGainDiscard(MBGain *s) {
     PCMQueue *q = s->fifo;
     if (q) {
+        q->primedFrames = 0;
         atomic_store(&q->overflow, false);
         atomic_store(&q->read, atomic_load(&q->write));
     }
@@ -99,6 +103,16 @@ static unsigned consume(MBGain *s, uint8_t *dst, float *mix, unsigned maxFrames)
     unsigned available = atomic_load_explicit(&q->write, memory_order_acquire) - r;
     // A single large Core Audio callback is not a backlog.
     unsigned chunk = atomic_load_explicit(&q->chunk, memory_order_relaxed);
+    // Direct Bluetooth mixes on a 5 ms timer independent of the HAL callback.
+    // Leave two ticks in the existing FIFO at startup, not a new wait on
+    // every short read. A large callback must still have room to arrive.
+    if (mix && available && q->primedFrames < s->primeFrames) {
+        if (available + chunk <= fifoFrames && available <= chunk + s->jitterFrames) {
+            q->primedFrames += maxFrames;
+            return 0;
+        }
+        q->primedFrames = s->primeFrames;
+    }
     if (available > chunk + s->jitterFrames) {
         r += available - chunk;
         available = chunk;

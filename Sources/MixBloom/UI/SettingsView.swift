@@ -3,22 +3,28 @@ import ServiceManagement
 import BloomCore
 
 @MainActor
-func makeSettingsWindow(model: AppModel) -> NSWindow {
-    let host = NSHostingController(rootView: SettingsView(model: model))
+func makeSettingsWindow(model: AppModel, permissions: Bool) -> NSWindow {
+    let host = NSHostingController(rootView: SettingsView(model: model, permissions: permissions))
     return NSWindow(contentViewController: host)
 }
 
 private struct SettingsView: View {
     let model: AppModel
     @AppStorage("experimentalOptions") private var experimental = false
-    @ViewState private var selection = Tab.general
-    private enum Tab { case general, bluetooth, experiments }
+    @ViewState private var selection: Tab
+    private enum Tab { case general, bluetooth, permissions, experiments }
+
+    init(model: AppModel, permissions: Bool) {
+        self.model = model
+        _selection = ViewState(initialValue: permissions ? .permissions : .general)
+    }
 
     var body: some View {
         ZStack {
             switch selection {
             case .general: GeneralSettings(model: model, experimental: $experimental)
             case .bluetooth: BluetoothSettings(model: model, testing: false)
+            case .permissions: PermissionSettings()
             case .experiments: BluetoothSettings(model: model, testing: true)
             }
         }
@@ -31,10 +37,11 @@ private struct SettingsView: View {
             Picker("设置", selection: $selection) {
                 Text("通用").tag(Tab.general)
                 Text("蓝牙").tag(Tab.bluetooth)
+                Text("权限").tag(Tab.permissions)
                 if experimental { Text("实验性选项").tag(Tab.experiments) }
             }
             .pickerStyle(.segmented)
-            .settingsPicker(width: 246)
+            .settingsPicker(width: 304)
             .softChange(experimental)
             .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
             .offset(y: -12)

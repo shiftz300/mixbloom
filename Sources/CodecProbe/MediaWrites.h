@@ -28,6 +28,7 @@ static uint8_t mediaStorage[MediaWindow][PacketCapacity];
 @property(strong, nonatomic) MediaSession *socket;
 @property(weak, nonatomic) IOBluetoothL2CAPChannel *channel;
 @property(readonly) unsigned frames;
+@property(readonly) double lastPressure;
 @property(readonly) unsigned completed;
 @property(readonly) unsigned spaceEvents, retries;
 - (void)spaceAvailable;
@@ -120,19 +121,22 @@ static uint8_t mediaStorage[MediaWindow][PacketCapacity];
             break;
         }
         struct pollfd p = {_socket.fd,POLLOUT,0};
-        int rc = poll(&p,1,0);
+        // Wake on actual space instead of sampling an empty queue every
+        // 0.8 ms. Bound the wait so disconnects and deadlines still run.
+        int rc = poll(&p,1,4);
         if ((rc < 0 && errno != EINTR) || (p.revents & (POLLERR|POLLHUP|POLLNVAL))) {
             _error = kIOReturnOffline;
             break;
         }
         if (rc > 0 && (p.revents & POLLOUT)) return YES;
-        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode
-                              beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.0008]];
+        if (rc == 0) _lastPressure = NSProcessInfo.processInfo.systemUptime;
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:NSDate.date];
     }
     return NO;
 }
 
 - (BOOL)writePacket:(const uint8_t *)bytes length:(unsigned)length frames:(unsigned)samples {
+    BOOL drained = _count != 0;
     if (length > _socket.mtu || ![self drain]) return NO;
     _slots[0].ticket = ++_serial;
     _slots[0].started = NSProcessInfo.processInfo.systemUptime;
@@ -140,7 +144,10 @@ static uint8_t mediaStorage[MediaWindow][PacketCapacity];
     _peak = _count = 1;
     unsigned offset = 0;
     while (offset < length) {
-        if (![self waitForBuffer]) return NO;
+        // The descriptor has one producer. Draining the last ticket
+        // already waited for POLLOUT. Only a retry needs another wait.
+        if (!drained && ![self waitForBuffer]) return NO;
+        drained = NO;
         double start = NSProcessInfo.processInfo.systemUptime;
         ssize_t sent = send(_socket.fd,bytes+offset,length-offset,MSG_DONTWAIT);
         int error = errno;

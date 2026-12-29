@@ -7,7 +7,7 @@ Control per-app volume and switch audio inputs and outputs from the macOS menu b
 - Right-click an app to enable **Bypass**. Volume, mute, and bypass settings persist across restarts.
 - Choose **LHDC V5** or **LDAC** from a compatible headset’s menu. Both are experimental and prefer a private macOS Classic Bluetooth socket, with an IOBluetooth fallback.
 
-Per-app mixing requires system audio recording permission. MixBloom never saves audio. Quitting or enabling Bypass can unmute apps.
+On first launch, macOS asks for system audio recording and Bluetooth access. Volume keys stay under macOS control. MixBloom never saves audio. Quitting or enabling Bypass can unmute apps.
 
 ## Build
 

@@ -55,7 +55,7 @@ final class BluetoothStream {
         queue.sync {
             StreamStatus(appID: appID, deviceUID: target, deviceName: sender.deviceName,
                          codec: sender.profile.codec.title, bitrate: sender.bitrate,
-                         sending: sender.sending && !closing, output: output, profile: sender.profile,
+                         sending: sender.sending && !sender.changingCodec && !closing, output: output, profile: sender.profile,
                          closing: closing, volume: sender.volume, muted: sender.muted)
         }
     }
@@ -67,9 +67,9 @@ final class BluetoothStream {
         }
     }
 
-    func changeBitrate(_ profile: CodecProfile) {
-        guard !closing else { return }
-        queue.sync { sender.changeBitrate(profile) }
+    @discardableResult func changeProfile(_ profile: CodecProfile) -> Bool {
+        guard !closing else { return false }
+        return queue.sync { sender.changeProfile(profile) }
     }
 
     func follow(_ source: Route) {
@@ -178,7 +178,8 @@ private final class Sender {
         guard device != nil else { throw AudioError("未选择耳机") }
         #endif
         self.direct = direct
-        volume = device?.volume ?? 0.5
+        let level = device?.volume ?? 0.5
+        volume = direct && level > 0 ? min(1, level + 2.0 / 16) : level
         muted = device?.muted ?? false
         sourceRate = profile.rate
         clockRate = profile.rate
@@ -194,9 +195,9 @@ private final class Sender {
               fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0,
               setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout.size(ofValue: yes))) == 0
         else { throw AudioError("无法配置音频通道") }
-        // Keep enough room to observe pressure, without hiding 400 ms of
-        // old PCM from the encoder. The writer limits the queue at each rate.
-        var receiveLimit = Int32(192000 * 6 / 10)
+        // Allow short radio pauses to drain through the paced encoder.
+        // This is capacity, not prefill. The helper also checks PCM age.
+        var receiveLimit = Int32(192000 * 6 / 5)
         _ = setsockopt(pair[1], SOL_SOCKET, SO_RCVBUF, &receiveLimit, socklen_t(MemoryLayout.size(ofValue: receiveLimit)))
         Self.sizeSendBuffer(pair[0], rate: profile.rate)
         child = CodecProbe.task(for: device, profile: profile)
@@ -212,14 +213,28 @@ private final class Sender {
     }
 
     private static func sizeSendBuffer(_ fd: Int32, rate: Int) {
-        var bytes = Int32(rate * 6 / 10)
+        var bytes = Int32(rate * 6 / 5)
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, socklen_t(MemoryLayout.size(ofValue: bytes)))
     }
 
-    func changeBitrate(_ next: CodecProfile) {
-        guard adjustment == nil, switching == nil, next.rate == sourceRate, sending else { return }
+    var changingCodec: Bool {
+        (switching ?? adjustment ?? profile).codec != profile.codec
+    }
+
+    // The direct helper reports the other available endpoint's AVDTP
+    // sample-rate mask before START. Offline encoders have no physical peer.
+    private var alternateRates: Int?
+
+    func changeProfile(_ next: CodecProfile) -> Bool {
+        guard direct, adjustment == nil, switching == nil, next.rate == sourceRate, sending else { return false }
+        if next.codec != profile.codec, let alternateRates {
+            let rates = [192000, 176400, 96000, 88200, 48000, 44100]
+            guard let index = rates.firstIndex(of: next.rate),
+                  alternateRates & (1 << index) != 0 else { return false }
+        }
         adjustment = next
         sentAdjustment = false
+        return true
     }
 
     // R: negotiated and initialized. S: first media write completed.
@@ -242,11 +257,14 @@ private final class Sender {
             let code = reply[0]
             let value = (Int(reply[1]) << 8) | Int(reply[2])
             switch code {
+            case 67 where direct && (!ready || changingCodec): alternateRates = value // C
             case 82 where !ready:
                 ready = true
                 lastProgress = .now()
             case 82 where awaitingClock:
-                guard let next = switching, value * 100 == next.rate else { throw AudioError("采样率响应无效") }
+                guard let next = switching,
+                      next.codec == profile.codec ? value * 100 == next.rate : value == 0
+                else { throw AudioError("编码切换响应无效") }
                 clockRate = next.rate
                 Self.sizeSendBuffer(socket.fileDescriptor, rate: clockRate)
                 epoch = 0
@@ -275,7 +293,7 @@ private final class Sender {
             }
         }
         if !ready && DispatchTime.now() > started + .seconds(connectionLimit) { throw AudioError("耳机连接超时") }
-        if DispatchTime.now() > switchDeadline { throw AudioError("耳机采样率切换超时") }
+        if DispatchTime.now() > switchDeadline { throw AudioError("耳机编码切换超时") }
         // Give the helper time to resolve outstanding media writes first.
         if ready && !awaitingClock && DispatchTime.now() > lastProgress + .seconds(sending ? 7 : 1) {
             throw AudioError("蓝牙发送无响应")
@@ -313,19 +331,23 @@ private final class Sender {
             for input in inputs.values { input.discard() }
         }
         if awaitingClock { return }
-        if direct, sending, sourceRate != clockRate, switching == nil, adjustment == nil {
-            var next = profile
+        let codecChange = adjustment.map { $0.codec != profile.codec } ?? false
+        if direct, sending, switching == nil, codecChange || (sourceRate != clockRate && adjustment == nil) {
+            var next = adjustment ?? profile
+            adjustment = nil
             next.rate = sourceRate
             guard next.rate == sourceRate else { throw AudioError("编码不支持当前采样率") }
             pending.withUnsafeMutableBytes { bytes in
-                bytes.storeBytes(of: UInt16(0x8000 | (sourceRate / 100)), as: UInt16.self)
+                // Bit 15 marks a command, bit 14 selects the other codec.
+                let flags = codecChange ? 0xc000 : 0x8000
+                bytes.storeBytes(of: UInt16(flags | (sourceRate / 100)), as: UInt16.self)
                 bytes.storeBytes(of: UInt16(next.bitrate), toByteOffset: 2, as: UInt16.self)
             }
             sent = 0
             length = 4
             awaitingClock = true
             switching = next
-            switchDeadline = .now() + .seconds(7)
+            switchDeadline = .now() + .seconds(codecChange ? 14 : 7)
         } else {
             let now = DispatchTime.now().uptimeNanoseconds
             if epoch == 0 { epoch = now }

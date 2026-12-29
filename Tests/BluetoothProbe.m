@@ -1,5 +1,8 @@
 // Exercise the actual probe without pairing, scanning or changing system audio.
 #import "../Sources/CodecProbe/Probe.m"
+#define main codecProbeMain
+#import "../Sources/CodecProbe/Direct.m"
+#undef main
 #include <assert.h>
 
 typedef NS_ENUM(unsigned, Mode) { Accept, InUse, Incompatible, Reject, SmallMTU, LinkFailure, MediaFailure, ReusedChannel, RejectOpen, RejectStart, NoReply, GoldenAges, GoldenLDAC };
@@ -397,6 +400,12 @@ static void checkBlockedMediaTail(void) {
     uint8_t old[480*6], fresh[480*6], readback[480*6];
     memset(old,0x19,sizeof old);
     memset(fresh,0x47,sizeof fresh);
+    header.stamp = uptimeMS() - 145;
+    assert(write(pair[1],&header,sizeof header) == sizeof header);
+    assert(write(pair[1],fresh,sizeof fresh) == sizeof fresh);
+    assert(readPCM(readback,sizeof readback) == 1 && !memcmp(readback,fresh,sizeof fresh));
+    assert(trimmed == 0 && pcmAgeMS >= 145);
+    header.stamp = uptimeMS();
     assert(write(pair[1],&header,sizeof header) == sizeof header);
     assert(write(pair[1],old,sizeof old) == sizeof old);
     assert(readPCM(readback,sizeof readback/2) == 1);
@@ -411,13 +420,122 @@ static void checkBlockedMediaTail(void) {
     assert(write(pair[1],fresh,sizeof fresh) == sizeof fresh);
     shutdown(pair[1],SHUT_WR);
     assert(readPCM(readback,sizeof readback) == 1);
-    assert(!memcmp(readback,fresh,sizeof fresh) && nextQuality == 500 && trimmed == 720);
+    assert(!memcmp(readback,fresh,sizeof fresh) && nextQuality == 500 && trimmed == 720 && pcmAgeMS < 145);
     nextQuality = -1;
     assert(dup2(original,STDIN_FILENO) == STDIN_FILENO);
     close(original);
     close(pair[1]);
     framed = streaming = NO;
     puts("PASS 5.006s stall skips partial and queued stale PCM, preserves bitrate command");
+}
+
+// Simulated 5 ms ticks on a link which can carry paired frames but
+// repeatedly stalls as soon as packet frequency rises. Include RTP wrap.
+static void checkLongLink(void) {
+    assert(rate == 44100);
+    uint8_t savedLimits = v5Limits;
+    v5Limits = 0;
+    assert(v5DepthMS(70,5,NO)==0 && v5DepthMS(12,65,NO)==59);
+    assert(v5DepthMS(70,5,YES)==70 && v5DepthMS(0,120,YES)==114);
+    LinkTrend t = {0};
+    assert(v5LiveTarget(&t,480,0,1,0,665)==480);
+    assert(v5LiveTarget(&t,480,60,1.03,1100,665)==480);
+    assert(v5LiveTarget(&t,480,93,1.08,1800,665)==320);
+    assert(v5LiveTarget(&t,320,93,1.08,1800,665)==240);
+    assert(v5LiveTarget(&t,480,120,1.08,1800,665)==240);
+    v5Limits = 0xc0;
+    assert(v5LiveTarget(&t,480,94,1.09,2400,665)==480);
+    v5Limits = 0;
+    assert(v5LiveTarget(&t,480,46,1.10,3600,665)==480);
+    assert(v5LiveTarget(&t,480,0,1.16,6900,665)==480);
+    puts("PASS PCM age, fast response before expiry, draining backlog and sink limits");
+
+    t = (LinkTrend){0};
+    for (unsigned i=0; i<6000; i++) {
+        unsigned depth = (i%200==180) ? 30 : 0;
+        assert(v5LiveTarget(&t,480,depth,1+i*.01,i*441,665)==480);
+    }
+    puts("PASS recurring moderate pressure suppresses unsafe upward probes");
+
+    t = (LinkTrend){0};
+    unsigned current=480, attempts=0;
+    uint32_t clock=UINT32_MAX-20000;
+    for (unsigned i=0;i<120000;i++) {
+        BOOL blocked=current>480;
+        clock+=blocked ? 100 : 220+(i%2);
+        double now=1+i*.005;
+        unsigned next=v5LiveTarget(&t,current,blocked?35:0,now,clock,665);
+        if (next==current) continue;
+        if (next>current) ++attempts;
+        t=afterV5Change(t,current,next,now);
+        current=next;
+        assert(current==480 || current==500);
+    }
+    assert(attempts>5 && attempts<=13);
+    unsigned seconds=0;
+    for (unsigned i=0;i<24000 && current<900;i++) {
+        clock+=220+(i%2);
+        double now=601+i*.005;
+        unsigned next=v5LiveTarget(&t,current,0,now,clock,665);
+        if (next!=current) t=afterV5Change(t,current,next,now);
+        current=next;
+        seconds=i/200;
+    }
+    assert(current==900);
+    printf("PASS ten-minute marginal link: %u probes, clear link recovered to 900 in %u s\n",attempts,seconds);
+
+    // A new lower failure cannot erase a higher tier's retry history.
+    t=afterV5Change((LinkTrend){.paired=480},550,525,1);
+    t=afterV5Change(t,525,500,2);
+    t=afterV5Change(t,500,525,6);
+    assert(v5Target(&t,525,0,7,0,665)==525);
+    assert(v5Target(&t,525,0,12,0,665)==525);
+    assert(v5Target(&t,525,0,16,0,665)==550);
+    t=afterV5Change((LinkTrend){.paired=480},320,400,1);
+    t.paired=480;
+    t=afterV5Change(t,400,320,2);
+    t.paired=480;
+    assert(v5Target(&t,320,0,3,0,665)==320);
+    assert(v5Target(&t,320,0,5,0,665)==320);
+    assert(v5Target(&t,320,0,8,0,665)==400);
+    v5Limits = savedLimits;
+    puts("PASS failed probes remembered independently above and below the paired tier");
+}
+
+static void checkAdaptivePackets(void) {
+    for (unsigned hz=44100; hz<=192000; hz=hz==44100 ? 48000 : hz*2) {
+        for (unsigned mtu=672; mtu<=679; mtu+=7) {
+            unsigned pair=pairedV5(hz,0,mtu-14), peak=bestV5(hz,0,mtu-14);
+            lhdcv5_enc_t *enc=lhdcv5_enc_new(LHDC_VERSION_1);
+            assert(enc && !lhdcv5_enc_init_encoder(enc,hz,24,LHDC_QUALITY_LOW0,mtu-14,LHDC_ENC_INTERVAL_20MS));
+            uint32_t block=0;
+            assert(!lhdcv5_enc_get_block_size(enc,&block) && block<=960);
+            uint8_t input[960*6]={0}, bytes[679];
+            unsigned lowest = hz == 44100 ? 240 : 256;
+            for (unsigned i=0;i<V5LevelCount;i++) {
+                unsigned target=v5Level(i,hz), credit=0,total=0,frames=0;
+                if (target>peak) continue;
+                for (int j=0;j<48;++j) {
+                    unsigned next=v5PacketRate(target,pair,peak,YES,&credit);
+                    assert(next==pair || next==peak || next==320 || next==lowest);
+                    assert(!lhdcv5_enc_set_bitrate_kbps(enc,next));
+                    uint32_t size=0,n=0, count=0;
+                    assert(!lhdcv5_enc_frame_bytes(hz,next,&size));
+                    for (int k=0;k<4 && !n;++k) {
+                        assert(!lhdcv5_enc_encode(enc,input,block*6,bytes,mtu-14,&n,&count));
+                    }
+                    assert(count==(next==peak?1:next==pair?2:next==320?3:4) && n==count*size && n+14<=mtu);
+                    frames+=count;
+                    total+=next*count;
+                    assert(total+credit==frames*target && credit<=2*(peak-pair));
+                }
+            }
+            unsigned empty=0;
+            assert(v5PacketRate(400,pair,peak,NO,&empty)==400 && empty==0);
+            lhdcv5_enc_free(enc);
+        }
+    }
+    puts("PASS V5 adaptive rate budgets, real encoder boundaries, MTU 672/679 at 44.1–192 kHz");
 }
 
 static void checkSocketSignaling(void) {
@@ -463,6 +581,7 @@ static void checkSocketWrites(void) {
         assert(recv(pair[1],received,sizeof received,MSG_DONTWAIT)==i && !memcmp(data,received,i));
         assert([writer drain] && writer.completed == i);
     }
+    assert(writer.lastPressure == 0);
     assert([writer submit:data length:26 frames:240]);
     int peer = pair[1];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
@@ -471,7 +590,7 @@ static void checkSocketWrites(void) {
     });
     assert([writer submit:data length:610 frames:240] && writer.longestWait >= 0.05);
     assert(recv(pair[1],received,sizeof received,MSG_DONTWAIT)==610 && [writer drain]);
-    assert(writer.peak == 1 && writer.completed == 674);
+    assert(writer.peak == 1 && writer.completed == 674 && writer.lastPressure > 0);
     close(pair[1]);
     assert(![writer submit:data length:610 frames:240] && writer.error && writer.completed == 674);
     [s invalidate];
@@ -479,8 +598,49 @@ static void checkSocketWrites(void) {
     puts("PASS one SDU per read at 1..672 bytes, stalled peer, MTU and disconnect");
 }
 
+static void checkEndpointReuse(void) {
+    int pcm[2], media[2], original = dup(STDIN_FILENO);
+    assert(original >= 0 && !socketpair(AF_UNIX,SOCK_STREAM,0,pcm));
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,media) && dup2(pcm[0],STDIN_FILENO)==STDIN_FILENO);
+    close(pcm[0]);
+    control = media[0];
+    disconnected = NO;
+    streaming = YES;
+    FakeChannel *channel = [FakeChannel new];
+    Signaling *session = [Signaling new];
+    session.channel = (id)channel;
+    channel.receiver = session;
+    assert(parseProfile(LHDC,44100,0));
+    for (int i=0; i<3; ++i) {
+        Codec codec = i==1 ? LDAC : LHDC;
+        channel.mode = i==2 ? GoldenAges : Accept;
+        channel.finished = NO;
+        uint16_t command[] = {CodecChangeFlag | 441, 0};
+        uint8_t response[] = {'R', i==2 ? 'D' : SwitchCodec, 0,0,0,0};
+        memcpy(response+2,command,sizeof command);
+        int n = i==2 ? 2 : sizeof response;
+        assert(write(media[1],response,n)==n);
+        assert(startEndpoint(session,codec,now(),NO)==(i==2 ? ProbeSuccess : SwitchCodec));
+        assert(channel.codec==codec && channel.finished && !channel.aborted && !channel.closed);
+        uint8_t out[3];
+        assert(read(pcm[1],out,3)==3 && out[0]=='C' && out[1]==0 && out[2]==(i==2 ? 0 : 0x30));
+        assert(read(media[1],out,3)==3 && out[0]=='O' && out[2]=='S');
+    }
+    streaming = NO;
+    rateCommand[0] = 0;
+    close(control);
+    control = -1;
+    close(media[1]);
+    close(pcm[1]);
+    assert(dup2(original,STDIN_FILENO)==STDIN_FILENO);
+    close(original);
+    puts("PASS LHDC / LDAC / LHDC over one signaling channel and single-codec capability mask");
+}
+
 int main(void) {
     @autoreleasepool {
+        checkEndpointReuse();
+        checkAdaptivePackets();
         checkSocketSignaling();
         checkSocketWrites();
         checkBlockedCall(NO);
@@ -597,12 +757,28 @@ int main(void) {
             if (i == 15) assert(target == 480);
         }
         puts("PASS 900 kbps retained on healthy links, paired frames for shallow blocked queues");
-        LinkTrend hold = {.singleFrameAfter = 35};
-        assert(v5LiveTarget(&hold,480,0,2,0,658) == 480);
-        for (unsigned tick=1;tick<330;++tick) {
-            assert(v5LiveTarget(&hold,480,0,2+tick/10.0,4410*tick,658) == 480);
+        LinkTrend hold = afterV5Change((LinkTrend){.paired=480},500,480,1);
+        hold = afterV5Change(hold,480,500,16);
+        hold = afterV5Change(hold,500,480,17);
+        for (unsigned tick=0;tick<300;++tick) {
+            assert(v5LiveTarget(&hold,480,0,17+tick/10.0,4410*tick,658) == 480);
         }
-        assert(v5LiveTarget(&hold,480,0,35,1455300,658) == 500);
+        assert(v5LiveTarget(&hold,480,0,47,4410*300,658) == 500);
+        LinkTrend startup = afterV5Change((LinkTrend){.paired=480},400,320,1);
+        assert(startup.probeAfter==4);
+        for (int tick=0;tick<=30;++tick) {
+            unsigned next=v5LiveTarget(&startup,320,0,1+tick/10.0,4410*tick,665);
+            assert(next==(tick<30 ? 320 : 400));
+        }
+        LinkTrend recovery = afterV5Change((LinkTrend){.paired=480},900,480,1);
+        assert(v5Target(&recovery,480,0,2,0,665)==480);
+        assert(v5Target(&recovery,480,0,7,0,665)==500);
+        LinkTrend retry = afterV5Change(recovery,500,525,8);
+        assert(v5Target(&retry,850,0,9,0,665)==850);
+        assert(v5Target(&retry,850,0,13,0,665)==850);
+        assert(v5Target(&retry,850,0,16,0,665)==900);
+        puts("PASS startup backoff and tier-specific retries after transient and repeated congestion");
+        checkLongLink();
         LinkTrend pause = {0};
         assert(v5LiveTarget(&pause,480,1,1,0,658) == 480);
         assert(v5LiveTarget(&pause,480,2,1.1,4410,658) == 480);
