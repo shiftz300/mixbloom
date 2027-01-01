@@ -178,8 +178,7 @@ private final class Sender {
         guard device != nil else { throw AudioError("未选择耳机") }
         #endif
         self.direct = direct
-        let level = device?.volume ?? 0.5
-        volume = direct && level > 0 ? min(1, level + 2.0 / 16) : level
+        volume = device?.volume ?? 0.5
         muted = device?.muted ?? false
         sourceRate = profile.rate
         clockRate = profile.rate

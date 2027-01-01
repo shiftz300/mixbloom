@@ -30,6 +30,8 @@ public final class AudioCoordinator: @unchecked Sendable {
     private var processingEnabled = true
     private var watchdog: DispatchSourceTimer?
     private var stream: BluetoothStream?
+    private var headsets = HeadsetMemory()
+    private var nativeLevels: [String: (level: HeadsetMemory.Level, ready: DispatchTime)] = [:]
     private var clockDeadline: DispatchTime?
 
     public init(deliver: @escaping @MainActor @Sendable (Snapshot) -> Void) {
@@ -52,6 +54,7 @@ public final class AudioCoordinator: @unchecked Sendable {
             self.processingEnabled = enabled
             if !enabled {
                 self.finishStream()
+                self.nativeLevels.removeAll()
             }
             self.refresh()
         }
@@ -115,6 +118,7 @@ public final class AudioCoordinator: @unchecked Sendable {
 
     private func reset() {
         finishStream()
+        nativeLevels.removeAll()
         observe([])
         for key in Array(sessions.keys) { remove(key) }
         failed.removeAll()
@@ -200,6 +204,27 @@ public final class AudioCoordinator: @unchecked Sendable {
         }
     }
 
+    private func remember(_ status: StreamStatus?) {
+        guard let status, status.sending, let uid = status.output?.uid else { return }
+        headsets.confirmed(status.profile.codec, level: .init(volume: status.volume, muted: status.muted), for: uid)
+    }
+
+    private func trackNativeLevels(_ inventory: Inventory) {
+        var current: [String: (level: HeadsetMemory.Level, ready: DispatchTime)] = [:]
+        let now = DispatchTime.now()
+        for device in inventory.outputs where device.isBluetooth && device.uid != stream?.target {
+            guard let volume = device.volume else { continue }
+            let level = HeadsetMemory.Level(volume: volume, muted: device.muted ?? false)
+            // A newly published HAL endpoint often starts with a temporary value.
+            let previous = nativeLevels[device.uid]
+            if let previous, now >= previous.ready, level != previous.level {
+                headsets.rememberSystem(level, for: device.uid)
+            }
+            current[device.uid] = (level, previous?.ready ?? now + .milliseconds(600))
+        }
+        nativeLevels = current
+    }
+
     private func refresh(_ message: String? = nil) {
         guard !stopped else { return }
         let inventory = Inventory()
@@ -258,7 +283,10 @@ public final class AudioCoordinator: @unchecked Sendable {
             watchdog = timer
             timer.resume()
         }
-        let snapshot = Snapshot(inventory: inventory, failures: failed.mapValues { $0.1 }, message: report, stream: stream?.status)
+        let status = stream?.status
+        remember(status)
+        if processingEnabled { trackNativeLevels(inventory) }
+        let snapshot = Snapshot(inventory: inventory, failures: failed.mapValues { $0.1 }, message: report, stream: status)
         Task { @MainActor [deliver] in deliver(snapshot) }
     }
 
@@ -276,6 +304,34 @@ public final class AudioCoordinator: @unchecked Sendable {
             }
             do { try self.beginStream(app.id, route, destination, profile) }
             catch { self.refresh(String(describing: error)) }
+        }
+    }
+
+    // Recheck the physical endpoint after HAL settles. Never apply an old
+    // device ID to another output or displace an active stream.
+    public func headsetConnected(_ device: SoundDevice, preset: CodecProfile, select: Bool, initial: Bool) {
+        queue.async {
+            guard !self.stopped, self.processingEnabled, self.stream == nil else { return }
+            let inventory = Inventory()
+            guard let live = inventory.outputs.first(where: {
+                $0.uid == device.uid && $0.id == device.id && $0.isBluetooth
+            }) else { return }
+            if let profile = self.headsets.resumeProfile(for: live.uid, preset: preset) {
+                self.connectOutput(live, profile)
+                return
+            }
+            if let level = self.headsets.systemLevel(for: live.uid) {
+                guard !initial else { return }
+                if live.muted != nil && level.muted && live.muted != true {
+                    _ = Property(live.id, kAudioDevicePropertyMute, live.scope).write(UInt32(1))
+                }
+                if let volume = live.volume, abs(volume - level.volume) > 0.001 {
+                    _ = live.volumeProperty?.write(level.volume)
+                }
+            } else if let volume = live.volume {
+                self.headsets.rememberSystem(.init(volume: volume, muted: live.muted ?? false), for: live.uid)
+            }
+            if !initial && select && !live.selected { self.control(live, .select) }
         }
     }
 
@@ -307,15 +363,22 @@ public final class AudioCoordinator: @unchecked Sendable {
         }
         var selected = profile
         selected.rate = Int(source.sampleRate)
+        guard selected.rate == Int(source.sampleRate) else {
+            refresh("编码不支持当前采样率")
+            return
+        }
         let route = Route(device: source.id, uid: source.uid, stream: clock, rate: source.rate, processes: [])
         do {
             try beginStream("", route, destination, selected, direct: true)
         } catch { refresh(String(describing: error)) }
     }
 
-    public func stopStream() {
+    public func stopStream(for requestedUID: String? = nil) {
         queue.async {
+            if let requestedUID, let active = self.stream, active.output?.uid != requestedUID { return }
+            let uid = requestedUID ?? self.stream?.output?.uid
             self.finishStream()
+            if let uid { self.headsets.useSystem(for: uid) }
             self.refresh()
         }
     }
@@ -323,6 +386,10 @@ public final class AudioCoordinator: @unchecked Sendable {
     private func beginStream(_ id: String, _ route: Route, _ output: SoundDevice?, _ profile: CodecProfile,
                              direct: Bool = false) throws {
         let current = try BluetoothStream(appID: id, route: route, device: output, profile: profile, direct: direct)
+        if direct, let output {
+            let level = headsets.directLevel(for: output.uid, native: output.volume, muted: output.muted ?? false)
+            current.setLevel(volume: level.volume, muted: level.muted)
+        }
         stream = current
         current.start { [weak self, process = current.child] event in
             self?.queue.async { [weak self] in
@@ -346,6 +413,7 @@ public final class AudioCoordinator: @unchecked Sendable {
             if stopped { stream = nil }
             return
         }
+        remember(current.status)
         current.close()
         for session in sessions.values where session.redirected { _ = session.redirect(false) }
         guard !stopped, current.output != nil, current.child.isRunning else {
@@ -384,7 +452,10 @@ public final class AudioCoordinator: @unchecked Sendable {
 #if DEBUG
 extension AudioCoordinator {
     public func restrictToSilentSource() {
-        queue.sync { fixtureOnly = "com.shiftz300.MixBloom.SilentSource" }
+        queue.sync {
+            headsets = HeadsetMemory(nil)
+            fixtureOnly = "com.shiftz300.MixBloom.SilentSource"
+        }
     }
 
     public var silentSourceRedirected: Bool {

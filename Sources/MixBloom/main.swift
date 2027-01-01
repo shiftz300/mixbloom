@@ -127,6 +127,7 @@ import BloomCore
     }
 
     private func stopAudio() {
+        model.cancelRestore()
         model.endTest()
         model.audio.stop()
     }

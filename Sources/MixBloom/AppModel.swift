@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
         guard value != enabled else { return }
         enabled = value
         UserDefaults.standard.set(value, forKey: "mixBloomEnabled")
-        if !value { endTest() }
+        if !value { cancelRestore(); endTest() }
         notice = nil
         audio.setProcessingEnabled(value)
     }
@@ -42,6 +42,19 @@ import UniformTypeIdentifiers
     var testResult: String?
     @ObservationIgnored private var probe: Process?
     @ObservationIgnored private var switcher = BluetoothSwitch()
+    @ObservationIgnored private var pendingRestore: Task<Void, Never>?
+    @ObservationIgnored private var pendingUID: String?
+
+    func cancelRestore() {
+        pendingRestore?.cancel()
+        pendingRestore = nil
+        pendingUID = nil
+    }
+
+    func control(_ device: SoundDevice, _ change: Control) {
+        if !device.isInput { cancelRestore() }
+        audio.control(device, change)
+    }
 
     // The system removes the native output while we own its AVDTP link.
     // Keep the row and the stop action stable across that transition.
@@ -90,7 +103,8 @@ import UniformTypeIdentifiers
     func chooseCodec(_ device: SoundDevice, _ choice: CodecProfile.Codec?, bitrate: Int? = nil) {
         guard enabled, !testing else { return }
         notice = nil
-        guard let choice else { audio.stopStream(); return }
+        cancelRestore()
+        guard let choice else { audio.stopStream(for: device.uid); return }
         var requested = profiles[device.uid]
         requested.codec = choice
         if let source = snapshot?.inventory.clock(for: device) { requested.rate = Int(source.sampleRate) }
@@ -99,6 +113,8 @@ import UniformTypeIdentifiers
     }
 
     func resetBluetooth() {
+        cancelRestore()
+        snapshot = nil
         batteries.removeAll()
         nativeCodecs.removeAll()
         switcher = BluetoothSwitch()
@@ -108,6 +124,7 @@ import UniformTypeIdentifiers
     private func receive(_ update: Snapshot) {
         let previous = snapshot?.stream
         snapshot = update
+        if previous?.sending != true, update.stream?.sending == true { notice = nil }
         if let stream = update.stream, let device = stream.output, stream.sending,
            profiles[device.uid] != stream.profile {
             profiles[device.uid] = stream.profile
@@ -123,20 +140,34 @@ import UniformTypeIdentifiers
             nativeCodecs[uid] = nil
         }
         if !testTarget.isEmpty && !ids.contains(testTarget) { testTarget = "" }
-        if let uid = switcher.connected(ids, enabled: autoBluetooth && previous?.output == nil && update.stream?.output == nil),
-           let newDevice = headphones.first(where: { $0.uid == uid && !$0.selected }) {
-            audio.control(newDevice, .select)
+        let initial = switcher.initial
+        let available = enabled && !testing && previous == nil && update.stream == nil
+        if !available || pendingUID.map({ !ids.contains($0) }) == true { cancelRestore() }
+        guard let uid = switcher.connected(ids, enabled: available, resumeKnown: true) else { return }
+        cancelRestore()
+        pendingUID = uid
+        // HAL may publish a headset before stereo and volume controls are ready.
+        // The pinned direct-output row prevents our own handoff from retriggering this.
+        pendingRestore = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            guard let self, enabled, !testing, snapshot?.stream == nil,
+                  let device = headphones.first(where: { $0.uid == uid }) else { return }
+            pendingUID = nil
+            pendingRestore = nil
+            audio.headsetConnected(device, preset: profiles[uid], select: autoBluetooth, initial: initial)
         }
     }
 
     func sendAudio(_ app: AudioApp, to device: SoundDevice) {
         guard enabled, !testing, snapshot?.stream == nil, rules[app.id]?.bypass != true else { return }
         notice = nil
+        cancelRestore()
         audio.startStream(app: app, device: device, profile: profiles[device.uid])
     }
 
     func testCodec() {
         guard enabled, !testing, snapshot?.stream == nil else { return }
+        cancelRestore()
         let target = testTarget
         let destination = headphones.first(where: { $0.uid == target })
         guard target.isEmpty || destination != nil else { testResult = "耳机已断开"; return }

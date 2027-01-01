@@ -15,9 +15,7 @@ private final class CodecItem: NSMenuItem {
     @available(*, unavailable)
     required init(coder: NSCoder) { fatalError() }
 
-    @objc private func choose() {
-        if state != .on { perform() }
-    }
+    @objc private func choose() { perform() }
 }
 
 @MainActor
@@ -40,6 +38,8 @@ func makeCodecMenu(device: SoundDevice, model: AppModel) -> NSMenu {
 
     let profile = own ? stream?.profile : nil
     func select(_ codec: CodecProfile.Codec?, bitrate: Int? = nil) {
+        // Selecting System also cancels a pending or previously failed restore.
+        if let codec, codec == profile?.codec, bitrate == nil || bitrate == profile?.bitrate { return }
         guard let current = model.headphones.first(where: { $0.uid == device.uid }),
               model.snapshot?.stream?.output?.uid == stream?.output?.uid,
               model.snapshot?.stream?.profile == stream?.profile,

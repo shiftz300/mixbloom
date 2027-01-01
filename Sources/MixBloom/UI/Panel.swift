@@ -223,7 +223,7 @@ private struct DeviceRow: View {
         let bitrate = transmitting ? direct?.bitrate : nativeCodec?.kbps
         let selected = !device.isInput && direct?.output != nil && direct?.sending == true ? own : device.selected
         HStack(spacing: RowMetrics.gap) {
-            Button { model.audio.control(device, .select) } label: {
+            Button { model.control(device, .select) } label: {
                 HStack(spacing: RowMetrics.labelGap) {
                     Image(systemName: device.symbol)
                         .font(.system(size: 13, weight: .medium))
@@ -254,8 +254,8 @@ private struct DeviceRow: View {
             if own || device.isInput || device.volume != nil || device.muted != nil {
                 Level(input: device.isInput, name: device.name, volume: own ? direct?.volume : device.volume,
                       muted: own ? direct?.muted : device.muted,
-                      adjust: { model.audio.control(device, .volume($0)) },
-                      toggle: { model.audio.control(device, .mute((own ? direct?.muted : device.muted) != true)) })
+                      adjust: { model.control(device, .volume($0)) },
+                      toggle: { model.control(device, .mute((own ? direct?.muted : device.muted) != true)) })
             }
         }
         .padding(.vertical, battery != nil || codec != nil ? 1 : 3)

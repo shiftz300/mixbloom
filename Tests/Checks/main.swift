@@ -177,6 +177,40 @@ check(reloaded["A"].arguments == ["v5","44100","400"] &&
       reloaded["B"].arguments == ["ldac","48000","660"], "independent headset presets survive restart")
 check(reloaded["C"] == profile && reloaded[""] == profile, "unsaved headset inherits previous settings")
 
+var remembered = HeadsetMemory(defaults)
+check(remembered.resumeProfile(for: "A", preset: reloaded["A"]) == nil, "presets alone never opt in to direct playback")
+check(remembered.directLevel(for: "A", native: 0.5, muted: false).volume == 0.5625 &&
+      remembered.directLevel(for: "B", native: 0, muted: true) == .init(volume: 0, muted: true) &&
+      remembered.directLevel(for: "C", native: 1, muted: false).volume == 1, "one initial step, preserving zero and full scale")
+let quiet = HeadsetMemory.Level(volume: 0.1193731, muted: false)
+let silent = HeadsetMemory.Level(volume: 0, muted: true)
+remembered.confirmed(.v5, level: quiet, for: "A")
+remembered.confirmed(.ldac, level: silent, for: "B")
+remembered.rememberSystem(.init(volume: 0.25, muted: false), for: "A")
+remembered.confirmed(.ldac, level: .init(volume: 1.1, muted: false), for: "A")
+let restoredHeadsets = HeadsetMemory(defaults)
+var unconfirmed = reloaded["A"]
+unconfirmed.codec = .ldac
+check(restoredHeadsets.resumeProfile(for: "A", preset: unconfirmed)?.arguments == ["v5","44100","400"] &&
+      restoredHeadsets.resumeProfile(for: "B", preset: reloaded["B"])?.arguments == ["ldac","48000","660"],
+      "restore the last confirmed codec per headset, independent of edited presets")
+check(restoredHeadsets.directLevel(for: "A", native: 0.9, muted: true) == quiet &&
+      restoredHeadsets.directLevel(for: "B", native: 1, muted: false) == silent,
+      "saved volume and mute survive restart without adding gain again")
+remembered.useSystem(for: "A")
+let systemOnly = HeadsetMemory(defaults)
+check(systemOnly.resumeProfile(for: "A", preset: profile) == nil &&
+      systemOnly.systemLevel(for: "A")?.volume == 0.25 &&
+      systemOnly.directLevel(for: "A", native: 0.25, muted: false) == quiet,
+      "returning to system keeps native and direct levels separate")
+var reconnect = BluetoothSwitch()
+check(reconnect.connected(["A"], enabled: true, resumeKnown: true) == "A" &&
+      reconnect.connected(["A"], enabled: true, resumeKnown: true) == nil &&
+      reconnect.connected([], enabled: false) == nil &&
+      reconnect.connected(["A"], enabled: true) == "A" &&
+      reconnect.connected(["A","B","C"], enabled: true) == nil,
+      "one restore per headset appearance, no duplicate or ambiguous restores")
+
 let batteryData = Data(#"""
 {"SPBluetoothDataType":[{"device_connected":[
   {"Pair":{"device_address":"01-23-45-67-89-AB","device_batteryLevelMain":"100%"}},

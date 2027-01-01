@@ -220,6 +220,7 @@ static int awaitMedia(Signaling *session, uint8_t seid, NSData *caps, Codec code
     }
 }
 
+static BOOL startedDirect;
 static int splitSend(Signaling *session, uint8_t seid, NSData *config, NSData *caps, Codec codec) {
     uint8_t body[32] = {seid,4,1,0,7,(uint8_t)config.length};
     memcpy(body+6,config.bytes,config.length);
@@ -230,6 +231,7 @@ static int splitSend(Signaling *session, uint8_t seid, NSData *config, NSData *c
     else if (!cancelled() && write(control,openCommand,2)==2 && nextCode(control,7)=='R') {
         if (![session request:Start bytes:&seid length:1]) result = session.requestError;
         else if (write(control,"S",1)==1) {
+            startedDirect = YES;
             puts("Start accepted");
             result = awaitMedia(session,seid,caps,codec);
         }
@@ -425,6 +427,10 @@ static int direct(NSString *name, Codec codec, unsigned quality, BOOL restoreOnl
         if (result != ProbeSignaling && result != ProbeMedia && result != ProbeTimeout && result != ProbeBusy) break;
         if (round < 2) waitFor(0.25 + 0.2*round);
     }
+    // A headset that went away during playback must stay disconnected.
+    // Opening it here would mask the next real connection from the menu.
+    if (streaming && startedDirect && !device.isConnected && result != ProbeSuccess)
+        return ProbeLink;
     restoreStereo(device,name);
     waitFor(0.55);
     AudioObjectID restored = deviceForName(name,kAudioObjectPropertyScopeOutput);

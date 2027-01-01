@@ -149,7 +149,7 @@ private struct BluetoothSettings: View {
                 GridRow {
                     Text("输出").frame(width: 52, alignment: .leading)
                     Toggle("连接时自动切换", isOn: $model.autoBluetooth)
-                        .help("蓝牙耳机连接时设为默认输出")
+                        .help("系统模式下将耳机设为默认输出。LHDC 和 LDAC 会自动恢复。")
                 }
             }
             if testing || devices.count > 1 {

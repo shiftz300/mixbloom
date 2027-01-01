@@ -92,14 +92,16 @@ public struct CodecProfiles {
     }
 }
 
-// Do not redirect output at launch, wake or on a volume notification.
+// Only one new headset at a time. Initial discovery may resume known modes,
+// but is never a reason to change the default system output.
 public struct BluetoothSwitch {
     private var previous: Set<String>?
     public init() {}
-    public mutating func connected(_ ids: Set<String>, enabled: Bool) -> String? {
+    public var initial: Bool { previous == nil }
+    public mutating func connected(_ ids: Set<String>, enabled: Bool, resumeKnown: Bool = false) -> String? {
         defer { previous = ids }
-        guard enabled, let previous else { return nil }
-        let added = ids.subtracting(previous)
+        guard enabled, !initial || resumeKnown else { return nil }
+        let added = ids.subtracting(previous ?? [])
         return added.count == 1 ? added.first : nil
     }
 }
