@@ -1,6 +1,7 @@
 import AppKit
 
-// Both appearances use a single template. Source RGB is never drawn.
+// Mark.png was extracted from the supplied artwork with ImageGen.
+// Both appearances use only the template's alpha channel.
 let template = NSImage(contentsOfFile: "Resources/Icon/Mark.png")!
 let mask = template.cgImage(forProposedRect: nil, context: nil, hints: nil)!
 func draw(_ pixels: Int, _ name: String, dark: Bool) throws {
